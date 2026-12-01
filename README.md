@@ -68,6 +68,10 @@ gguf-check -de --standard                      # Any CLI command in German
 - **Other AI Formats:** Safetensors (header bounds, offsets, trailing data), PyTorch/Pickle/Joblib/NumPy (static opcode inspection via `pickletools.genops`, never `pickle.load`), ONNX (external data path traversal), Keras (`.keras` Lambda layers), HDF5, Hugging Face/MLX configs (`auto_map`, `chat_template.jinja`, `additional_chat_templates`), and Ollama manifests/templates/Modelfiles.
 - **Host & Runner Checks (`standard` and `deep`):** Malspark Windows traces (`%APPDATA%\ollie`, `%TEMP%\d.exe`, `%SystemRoot%\Temp\payload.ps1`, Registry `Run`/`RunOnce`), macOS `LaunchAgents`/`LaunchDaemons`, Linux `systemd`/autostart, `~/.config/ollie`, exposed `OLLAMA_HOST` bindings, and MCP config audits.
 
+## Prompt for your own AI agent
+
+[PROMPT_KI_AGENT_DE.md](PROMPT_KI_AGENT_DE.md) (German): a checked prompt for Claude Code, Codex or OpenCode. The agent reads the script first, asks which scan mode you want, runs exactly one read-only scan and explains every finding.
+
 ## Requirements
 
 - **Node.js** 16+ (for `npx` / `npm`)
