@@ -1,0 +1,49 @@
+{
+  "name": "gguf-check",
+  "version": "2.1.0",
+  "description": "Experimental script to scan local LLM files (GGUF, Safetensors, Pickle, ONNX, Keras, Ollama, Hugging Face) for hidden malware. Read-only, offline, interactive TUI.",
+  "license": "MIT",
+  "author": "Fabian (ichbinfabian)",
+  "keywords": [
+    "gguf",
+    "llm",
+    "ai-security",
+    "malware-scanner",
+    "ollama",
+    "lm-studio",
+    "huggingface",
+    "safetensors",
+    "pickle",
+    "onnx",
+    "keras",
+    "tui",
+    "cli",
+    "security"
+  ],
+  "bin": {
+    "gguf-check": "bin/gguf-check.js"
+  },
+  "files": [
+    "bin/",
+    "python/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "dependencies": {},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nicremo/gguf-check.git"
+  },
+  "homepage": "https://github.com/nicremo/gguf-check#readme",
+  "bugs": {
+    "url": "https://github.com/nicremo/gguf-check/issues"
+  }
+}
