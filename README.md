@@ -56,7 +56,7 @@ JSON keeps schema version 2. Use `severity` and `coverage` for each file (`schwe
 
 ## What gets checked
 
-- **GGUF v2/v3** checks metadata, tensor dimensions and offsets, padding, gaps, appended data, chat templates, selected tokenizer inconsistencies and unusual data in weight blocks whose scale is zero. The size table covers 37 tensor types including PTQ1_0 (143). PQ2_0 (142) is a separate fork layout and is flagged as such.
+- **GGUF v2/v3** checks metadata, tensor dimensions and offsets, padding, gaps, appended data, chat templates, selected tokenizer inconsistencies and unusual data in weight blocks whose scale is zero. The size table covers 40 tensor types including PTQ1_0 (143). PQ2_0 (142) is a separate fork layout and is flagged as such.
 - **Safetensors** checks header bounds, metadata, data types, offsets and trailing data. A null metadata map is treated as absent. **ONNX** checks external references in supported graphs and sparse tensor attributes, including paths relative to Hugging Face snapshots. **Keras and HDF5** checks look for risky configuration or code markers. HDF5 checks sample the first 4 MiB and last 1 MiB. Stored HDF5 weights inside ZIP files receive a leading sample of up to 4 MiB.
 - **Pickle, PyTorch, Joblib and NumPy** use static inspection, including consecutive Pickle streams, selected archive entries and object arrays. Numeric NumPy arrays receive a header check. Compressed ZIP entries require bounded decompression to verify their size. Inspected ZIP members can use stored data, DEFLATE or BZIP2. The scanner never reconstructs Python objects from Pickle data.
 - **Templates and runner files** include Hugging Face cache snapshots, model configs, additional templates, Ollama manifests, template layers and Modelfiles. Local checks can inspect Python text referenced by `auto_map` and one level of sibling imports. They read at most 32 modules and 512 KiB per module. Text in comments can also match.
@@ -68,7 +68,7 @@ The scanner opens inputs read-only. It never loads a model, evaluates a template
 
 Local scans make no direct network requests. Installing or running through npm may contact the registry. Operating systems can fetch files on mounted or synced storage. The scanner tries to skip known cloud placeholders and network mounts, but detection varies by platform. Choose local paths for an offline check.
 
-Only `--hf` or the explicit Hugging Face action in the interface requests remote data. Remote checks use repository listings and selected content or byte ranges. They provide less coverage than local scans.
+Only `--hf` or the explicit Hugging Face action in the interface requests remote data. Remote checks use repository listings and selected content or byte ranges. They read GGUF and Safetensors headers, chat templates and configurations. Other weight files, such as `pytorch_model.bin` or ONNX, are listed as unclear until you download and scan them.
 
 Template checks are heuristic. The scanner compares original text and a normalized copy for command patterns. It can simplify some literal expressions but does not model runtime variables, filters or control flow. An OK result cannot guarantee that a rendered prompt is safe. A vocabulary warning may indicate missing inputs or outputs of a merge rule.
 

@@ -20,8 +20,11 @@ Experimental release. The standalone scanner continues to use only the Python st
 - Checked GGUF tensor order, empty tensors, boolean arrays and metadata-only hashes. Bounded Safetensors shape arithmetic and checked ONNX functions and training graphs.
 - Improved Pickle frame and memo checks, compressed streams, NumPy object arrays and size checks, archived templates and Keras configuration handling.
 - Followed nested Ollama manifest lists within a shared limit. Flagged missing model coverage, invalid references and duplicate manifest keys. Escaped control characters and lone surrogates in reports.
-- Tested on real Windows 11, Linux arm64, Linux x64 and macOS machines with existing model collections.
+- Tested on Windows 11, Linux arm64 and macOS machines with existing model collections. Automated tests also run on Linux x64.
 - Large tokenizers from current models such as Qwen, Gemma and Llama no longer make a standard scan unclear. Merged GGUF files with a shard count of 0 no longer raise an alert.
+- Hugging Face checks name weight files that they cannot inspect, retry a stalled download once, stop after the first denied request and download much less header data. Pull request revisions and `owner/repo@revision` work. Other hosts are rejected.
+- Configurations with `Infinity` or `NaN` are checked completely. Code from another repository of the same publisher is unclear instead of suspicious.
+- Recognized the older ARM types Q4_0_4_4, Q4_0_4_8 and Q4_0_8_8.
 - Read PyTorch files saved before version 1.6, Python 2 NumPy headers and Ollama manifest lists with several runner variants.
 - Preserved incomplete results across duplicate names, truncated metadata, skipped model entries, compressed stream tails and oversized tensor gaps. A damaged member no longer stops inspection of independent archive entries. Reports distinguish partial checks from planned samples and empty results.
 - Checked Pickle preambles in PyTorch archives, nested ZIP members and ONNX sparse tensor references. Separated NumPy field names from object dtypes. Sampled HDF5 weight markers inside Keras archives.
@@ -35,7 +38,8 @@ Experimental release. The standalone scanner continues to use only the Python st
 
 - On Windows, reports can be updated in place, absolute Hugging Face cache links are followed and `--json -` always writes UTF-8. Registry entries that cannot be read are reported.
 - The mouse now works in Windows consoles.
-- Automatic scans skip Dart `.dill` build files and unrelated 7z archives.
+- Automatic scans skip Dart `.dill` build files, unrelated 7z archives and `.bin` ZIP files without a Pickle member.
+- PowerShell aliases that appear as plain vocabulary entries no longer raise an alarm.
 - Linux startup checks follow unit aliases instead of reporting them as unreadable.
 - Report targets are checked before the scan starts. `--max-file-seconds` now also applies to deep scans.
 - Alerts lead the HTML summary and the interface message even when another file could not be checked.

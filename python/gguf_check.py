@@ -39,7 +39,6 @@ import lzma
 import math
 import os
 import pickletools
-import platform
 import plistlib
 import queue
 import re
@@ -126,6 +125,7 @@ def tr_fmt(fmt: str) -> str:
         "Windows-PE (IOC-Prüfung)": "Windows PE (IOC)",
         "ZIP-Archiv": "ZIP Archive",
         "TAR-Archiv": "TAR Archive",
+        "Archiv": "Archive",
         "Unbekannt": "Unknown",
     }.get(fmt, fmt)
 
@@ -211,6 +211,10 @@ GGML_TYPES: Dict[int, Tuple[str, int, int]] = {
     28: ("F64", 1, 8),
     29: ("IQ1_M", 256, 56),
     30: ("BF16", 1, 2),
+    # Removed upstream, but still used by published ARM quantizations.
+    31: ("Q4_0_4_4", 32, 18),
+    32: ("Q4_0_4_8", 32, 18),
+    33: ("Q4_0_8_8", 32, 18),
     34: ("TQ1_0", 256, 54),
     35: ("TQ2_0", 256, 66),
     39: ("MXFP4", 32, 17),
@@ -441,7 +445,7 @@ KNOWN_BENIGN_TEMPLATE_SHA256: Dict[str, str] = {
 BENIGN_DOC_DOMAINS: Set[str] = {
     "huggingface.co", "hf.co", "qwenlm.github.io", "mistral.ai", "json-schema.org",
     "github.com", "ollama.com", "openai.com", "anthropic.com", "ai.meta.com",
-    "llama.meta.com", "deepseek.com", "nvidia.com", "developer.nvidia.com",
+    "llama.meta.com", "llama.com", "deepseek.com", "nvidia.com", "developer.nvidia.com",
     "python.org", "docs.python.org", "example.com", "example.org", "localhost",
     "127.0.0.1", "en.wikipedia.org", "arxiv.org", "apache.org", "creativecommons.org",
 }
@@ -1095,12 +1099,12 @@ def resolve_hf_token(explicit: Optional[str] = None) -> Optional[str]:
     return None
 
 
-def http_fetch_range_strict(
+def _http_fetch_range_once(
     url: str,
     start: int,
     end_inclusive: int,
     token: Optional[str] = None,
-    timeout: int = 30,
+    timeout: int = 20,
 ) -> Tuple[bytes, Optional[int]]:
     """Fetch an HTTP byte range strictly enforcing 206 and max length protection."""
     expected = max(0, end_inclusive - start + 1)
@@ -1154,16 +1158,27 @@ def http_fetch_range_strict(
         raise RuntimeError(L(f"Unexpected HTTP status {status}", f"Unerwarteter HTTP-Status {status}"))
 
 
+def http_fetch_range_strict(url: str, start: int, end_inclusive: int, token: Optional[str] = None) -> Tuple[bytes, Optional[int]]:
+    """Fetch one byte range. Retry once after a stalled or dropped connection."""
+    try:
+        return _http_fetch_range_once(url, start, end_inclusive, token)
+    except OSError as exc:
+        if getattr(exc, "code", None) is not None:
+            raise  # An HTTP status is a definite answer.
+        return _http_fetch_range_once(url, start, end_inclusive, token)
+
+
 class SafeRemoteReader:
     """Bounded HTTP Range reader for Hugging Face GGUF inspection without full downloads."""
 
-    CHUNK = 4 << 20
     MAX_HEADER_CACHE = 32 << 20
 
-    def __init__(self, url: str, size: int, token: Optional[str] = None) -> None:
+    def __init__(self, url: str, size: int, token: Optional[str] = None, chunk: int = 1 << 20) -> None:
         self.url = url
         self.size = size
         self.token = token
+        self.chunk = chunk
+        self.needed = 0
         self.remote = True
         self.bytes_read = 0
         self.changed_during_scan = False
@@ -1174,11 +1189,12 @@ class SafeRemoteReader:
         target = self._pos + n
         if target > self.size:
             raise EOFError(L("Remote file ended unexpectedly inside header", "Entfernte Datei endet unerwartet mitten im Dateikopf"))
+        self.needed = max(self.needed, target)
         while target > len(self._buf):
             start = len(self._buf)
             if start >= self.MAX_HEADER_CACHE:
                 raise ScanLimitError(L("Remote GGUF header exceeds 32 MB range budget", "Entfernter GGUF-Kopf überschreitet 32 MB Range-Budget"))
-            end = min(self.size, start + self.CHUNK, self.MAX_HEADER_CACHE) - 1
+            end = min(self.size, start + max(self.chunk, min(start, 4 << 20)), self.MAX_HEADER_CACHE) - 1
             chunk, total = http_fetch_range_strict(self.url, start, end, token=self.token)
             if not chunk:
                 raise EOFError(L("No data received from server", "Keine Daten vom Server erhalten"))
@@ -1680,7 +1696,8 @@ _TPL_STRONG_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, Tup
         ("PowerShell or shell command execution", "PowerShell- oder Befehlszeilen-Ausführung"),
         re.compile(
             r"\b(?:powershell|pwsh)\b|cmd(?:\.exe)?\s*/[ck]\b|start-process|"
-            r"invoke-expression|\biex\b|bash\s+-c\b|\bsh\s+-c\b|"
+            # A bare "iex" line is an ordinary vocabulary entry.
+            r"invoke-expression|\biex\b(?![ \t]*(?:\n|$))|[|;&(]\s*iex\b|bash\s+-c\b|\bsh\s+-c\b|"
             r"\bchmod\s+\+x\s+(?:[/.$~]|[^\s]{1,128}\s*(?:&&|;))",
             re.I,
         ),
@@ -1692,7 +1709,7 @@ _TPL_STRONG_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, Tup
         "TPL-001",
         ("Download command in chat template", "Download-Werkzeug in Vorlage"),
         re.compile(
-            r"invoke-webrequest|\biwr\b|\birm\b|downloadstring|downloadfile|"
+            r"invoke-webrequest|\bi(?:wr|rm)\b(?:[ \t(\"']|`\r?\n)+(?=-\w|\S*(?:://|\$|\w\.\w))|downloadstring|downloadfile|"
             r"\bcurl\s+-[a-zA-Z]*[oO]|\bwget\s+-[a-zA-Z]*[oO]|bitsadmin|certutil",
             re.I,
         ),
@@ -3721,8 +3738,8 @@ def scan_gguf(
 # 7. MULTI-FORMAT AI SECURITY SCANNERS (SAFETENSORS, PICKLE, ONNX, KERAS, HF)
 # =============================================================================
 
-def _json_loads_check_dups(raw: str) -> Tuple[Any, List[str]]:
-    """Parse strict JSON (rejecting NaN/Infinity) while recording duplicate keys."""
+def _json_loads_check_dups(raw: str, constants: bool = False) -> Tuple[Any, List[str]]:
+    """Parse JSON while recording duplicate keys. Python loaders also accept NaN and Infinity."""
     dups: List[str] = []
 
     def hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -3736,7 +3753,7 @@ def _json_loads_check_dups(raw: str) -> Tuple[Any, List[str]]:
     def reject_const(c: str) -> Any:
         raise ValueError(L(f"Invalid JSON constant: {c}", f"Ungültige JSON-Konstante: {c}"))
 
-    parsed = json.loads(raw, object_pairs_hook=hook, parse_constant=reject_const)
+    parsed = json.loads(raw, object_pairs_hook=hook, parse_constant=None if constants else reject_const)
     return parsed, sorted(set(dups))
 
 
@@ -4693,7 +4710,7 @@ class _ArchiveScan:
                 28, "hoch", escape_terminal(name, 100), L("Archive includes code.", "Archiv enthält Code."),
                 L("Verify model origin.", "Herkunft des Modells prüfen."), name))
         elif low.endswith(("config.json", "metadata.json", "chat_template.json")):
-            obj, duplicates = _json_loads_check_dups(data.decode("utf-8"))
+            obj, duplicates = _json_loads_check_dups(data.decode("utf-8"), constants=True)
             if duplicates:
                 self.coverage[name] = "unvollständig"
             _walk_keras_config(obj, name, self.findings)
@@ -5070,12 +5087,12 @@ def _npy_dtype(descr: Any) -> Tuple[bool, int]:
     if isinstance(descr, list):
         objects = False
         width = 0
-        for field in descr:
-            if not isinstance(field, tuple) or len(field) not in (2, 3):
+        for part in descr:
+            if not isinstance(part, tuple) or len(part) not in (2, 3):
                 raise ValueError("NPY field")
-            obj, item = _npy_dtype(field[1])
+            obj, item = _npy_dtype(part[1])
             objects |= obj
-            shape = field[2] if len(field) == 3 else ()
+            shape = part[2] if len(part) == 3 else ()
             width += item * _npy_count(shape if isinstance(shape, tuple) else (shape,))
         return objects, min(width, 1 << 64)
     raise ValueError("NPY dtype")
@@ -5469,7 +5486,8 @@ def scan_onnx(
 # --- Keras (.keras ZIP) & HDF5 (.h5/.hdf5) Scanner ---
 
 def _risk(rule: str, region: str, title: str, evidence: str) -> RuleFinding:
-    return RuleFinding(rule, title, region.split(":", 1)[0], "AUFFÄLLIG", 70, "mittel",
+    category = {"REPO": "code", "KER": "keras", "REF": "pfad_traversal", "BIN": "binär"}.get(rule.split("-")[0], "struktur")
+    return RuleFinding(rule, title, category, "AUFFÄLLIG", 70, "mittel",
                        escape_terminal(evidence, 160), title,
                        L("Check the source before opening this file.", "Vor dem Öffnen die Herkunft prüfen."), region)
 
@@ -5709,6 +5727,14 @@ def _auto_map_refs(mapping: Dict[str, Any]) -> Iterable[str]:
                 yield entry
 
 
+def _second_repository(ref: str, region: str, owners: Iterable[str]) -> RuleFinding:
+    finding = _risk("REPO-002", region, L("Code from a second repository", "Code aus einem zweiten Projekt"), ref)
+    if ref.split("/", 1)[0].lower() in {o.lower() for o in owners if o}:
+        # Publishers often share one implementation. It remains unchecked, not suspicious.
+        finding.schweregrad, finding.score = "HINWEIS", 38
+    return finding
+
+
 def _check_named_templates(value: Any, source: str, findings: List[RuleFinding],
                            coverage: Coverage, key: str) -> None:
     if isinstance(value, dict):
@@ -5737,7 +5763,10 @@ def _inspect_local_modules(reader: SafeFileReader, folder: str, mapping: Dict[st
     pending: Dict[str, bool] = {}
     for ref in _auto_map_refs(mapping):
         if "--" in ref:
-            findings.append(_risk("REPO-002", "config.json", L("Code from a second repository", "Code aus einem zweiten Projekt"), ref))
+            cached = re.search(r"models--(.+?)--", folder)
+            owners = (cached[1] if cached else "", os.path.basename(os.path.dirname(os.path.abspath(folder))))
+            findings.append(_second_repository(ref, "config.json", owners))
+            coverage["auto_map:" + escape_terminal(ref, 80)] = "unvollständig"
             continue
         if len(pending) >= 32:
             coverage["config_json"] = "unvollständig (Budget)"
@@ -5753,7 +5782,7 @@ def _inspect_local_modules(reader: SafeFileReader, folder: str, mapping: Dict[st
             break
         checked.add(module)
         if not module.isidentifier() or len(module) > 160:
-            coverage["config_json"] = "unvollständig"
+            coverage["auto_map:" + escape_terminal(module, 80)] = "unvollständig"
             continue
         filename = module + ".py"
         path = os.path.join(folder, filename)
@@ -5867,7 +5896,7 @@ def scan_hf_config_or_template(
         coverage["modelfile"] = "vollständig" if not too_big else "unvollständig"
     elif base.endswith(".json") and not too_big:
         try:
-            obj, dups = _json_loads_check_dups(text)
+            obj, dups = _json_loads_check_dups(text, constants=True)
         except ValueError as exc:
             unclear_reason = L(f"Invalid JSON: {exc}", f"Ungültiges JSON: {exc}")
             obj, dups = None, []
@@ -6882,6 +6911,16 @@ def discover_candidates(
         if ext == ".dill" and head.startswith(b"\x90\xab\xcd\xef"):
             return  # Dart and Flutter build output uses the same extension.
 
+        if ext == ".bin" and head.startswith(b"PK\x03\x04") and not (deep or explicit_mode):
+            # Games and tools ship ordinary ZIP files as .bin. PyTorch requires a Pickle member.
+            try:
+                with SafeFileReader(real, byte_budget=16 << 20) as sr, _open_zip(_ArchiveView(sr)) as zf:
+                    if not getattr(zf.fp, "truncated", False) and not any(
+                            n.lower().endswith(_PICKLE_SUFFIXES) for n in zf.namelist()):
+                        return
+            except Exception:
+                pass  # Report unreadable archives instead of hiding them.
+
         # Skip generic config.json files outside AI model folders (unless they contain AI model keys)
         if low == "config.json" and not explicit_mode:
             if not any(k in head for k in (b'"architectures"', b'"model_type"', b'"auto_map"', b'"quantization_config"', b'"vocab_size"')):
@@ -7538,16 +7577,22 @@ def parse_hf_spec(spec: str) -> Tuple[str, str, Optional[str]]:
     only_file: Optional[str] = None
     if s.startswith(("http://", "https://")):
         u = urllib.parse.urlparse(s)
+        if (u.hostname or "").lower() not in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            raise ValueError(L(f"Not a Hugging Face address: {spec}", f"Keine Hugging-Face-Adresse: {spec}"))
         parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/") if p]
     else:
         parts = [p for p in s.strip("/").split("/") if p]
     if len(parts) < 2:
         raise ValueError(L(f"Invalid Hugging Face target: {spec}", f"Ungültiges Hugging-Face-Ziel: {spec}"))
-    repo = f"{parts[0]}/{parts[1]}"
+    name, _, tag = parts[1].partition("@")
+    repo = f"{parts[0]}/{name}"
+    revision = tag or revision
     rest = parts[2:]
     if len(rest) >= 2 and rest[0] in ("blob", "resolve", "tree", "raw"):
-        revision = rest[1]
-        rest = rest[2:]
+        # Pull request revisions contain slashes: refs/pr/1.
+        count = 3 if rest[1] == "refs" and len(rest) >= 4 else 1
+        revision = "/".join(rest[1:1 + count])
+        rest = rest[1 + count:]
     if rest:
         only_file = "/".join(rest)
     return repo, revision, only_file
@@ -7595,6 +7640,8 @@ def scan_hf_remote(
     if not isinstance(tree, list):
         raise ValueError(L("Unexpected Hugging Face API response", "Unerwartete Antwort der Hugging-Face-API"))
 
+    skipped: List[str] = []
+    gguf_chunk = 1 << 20
     for entry in tree:
         if not isinstance(entry, dict) or entry.get("type") != "file":
             continue
@@ -7618,16 +7665,20 @@ def scan_hf_remote(
             or (low.startswith("additional_chat_templates/") and low.endswith(_TEMPLATE_SUFFIXES))
         )
         if not (is_gguf_f or is_st_f or is_tpl_f):
+            if os.path.splitext(low)[1] in MODEL_EXTENSIONS:
+                skipped.append(path)
             continue
 
         if progress_cb:
             progress_cb(f"HF Remote: {path}")
         try:
             if is_gguf_f:
-                with SafeRemoteReader(url, size, token=token) as rr:
+                with SafeRemoteReader(url, size, token=token, chunk=gguf_chunk) as rr:
                     res = scan_gguf(rr, label, mode="only", progress_cb=progress_cb)
+                    # Quantizations of one model have nearly identical header sizes.
+                    gguf_chunk = max(gguf_chunk, rr.needed + (64 << 10))
             elif is_st_f:
-                with SafeRemoteReader(url, size, token=token) as rr:
+                with SafeRemoteReader(url, size, token=token, chunk=256 << 10) as rr:
                     res = scan_safetensors(rr, label, mode="only", progress_cb=progress_cb)
             else:
                 cap = min(size, 4 << 20) if size > 0 else (4 << 20)
@@ -7645,7 +7696,7 @@ def scan_hf_remote(
                     r_findings.extend(tf)
                 elif low.endswith(".json"):
                     try:
-                        obj, duplicates = _json_loads_check_dups(txt)
+                        obj, duplicates = _json_loads_check_dups(txt, constants=True)
                         if duplicates or not isinstance(obj, dict):
                             remote_cov["remote_text"] = "unvollständig"
                         if isinstance(obj, dict):
@@ -7654,7 +7705,8 @@ def scan_hf_remote(
                             if os.path.basename(low) == "config.json" and isinstance(obj.get("auto_map"), dict) and obj["auto_map"]:
                                 for ref in _auto_map_refs(obj["auto_map"]):
                                     if "--" in ref:
-                                        r_findings.append(_risk("REPO-002", path, L("Code from a second repository", "Code aus einem zweiten Projekt"), ref))
+                                        r_findings.append(_second_repository(ref, path, (repo.split("/")[0],)))
+                                        remote_cov["auto_map:" + escape_terminal(ref, 80)] = "unvollständig"
                                 r_findings.append(RuleFinding(
                                     id="REPO-001", titel=L("Remote model requires custom Python code (auto_map)", "Remote-Modell erfordert eigenen Code (auto_map)"),
                                     kategorie="code", schweregrad="HINWEIS", score=38, konfidenz="hoch",
@@ -7669,6 +7721,8 @@ def scan_hf_remote(
             res["pfad"] = url
             res["revision"] = revision
             prov = classify_provenance(f"models--{repo.replace('/', '--')}/{path}", url, [], res.get("sha256"))
+            if prov["klasse"] != "gemeldetes_repo":
+                prov["grundlage"] = L("Hugging Face repository address", "Adresse des Hugging-Face-Projekts")
             res["herkunft"] = prov
             if repo.lower() in KNOWN_MALICIOUS_REPOS:
                 rf = RuleFinding(
@@ -7685,12 +7739,25 @@ def scan_hf_remote(
                 res["risiko_score"] = max(res.get("risiko_score") or 0, 94)
             results.append(res)
         except Exception as exc:
+            denied = not token and getattr(exc, "code", None) in (401, 403)
+            hint = L("Access denied. Accept the model terms and set HF_TOKEN.",
+                     "Zugriff verweigert. Modellbedingungen akzeptieren und HF_TOKEN setzen.") if denied else str(exc)
             results.append({
                 "datei": label, "pfad": url, "format": "HF-Remote", "groesse": size,
                 "gelesene_bytes": 0, "status": "FEHLER", "schweregrad": "FEHLER",
-                "risiko_score": None, "befunde": [], "hinweise": [escape_terminal(str(exc), 200)],
+                "risiko_score": None, "befunde": [], "hinweise": [escape_terminal(hint, 200)],
                 "regeln": [], "abdeckung": {"remote": "fehlerhaft"},
             })
+            if denied:
+                break  # Every other file would fail the same way.
+    if skipped and any(r["status"] != "FEHLER" for r in results):
+        names = ", ".join(escape_terminal(os.path.basename(p), 48) for p in skipped[:3])
+        results.append(_finalize_artifact_result(
+            {"datei": repo, "pfad": f"https://huggingface.co/{repo}", "format": "HF-Remote", "groesse": 0,
+             "gelesene_bytes": 0, "revision": revision},
+            [], {"remote": "unvollständig"}, unclear_reason=L(
+                f"{len(skipped)} weight file(s) can only be checked after download: {names}",
+                f"{len(skipped)} Gewichtsdatei(en) erst nach dem Download prüfbar: {names}")))
     return results
 
 

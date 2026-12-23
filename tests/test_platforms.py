@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import types
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -232,6 +233,32 @@ class Targets(OfflineCase):
             with self.subTest(mode=mode):
                 found, _ = gc.discover_candidates([("test", str(self.root))], mode=mode, explicit_mode=True)
                 self.assertEqual({Path(c.shown_path).name for c in found}, {"Modelfile.dev", "chat.j2"})
+
+    def test_command_aliases_in_vocabulary(self) -> None:
+        def hits(text: str) -> bool:
+            return any(f.score >= 55 for f in gc.analyze_template_text(text, "meta:vocab")[0])
+
+        for text in ("tats\nirm\n\u2581flowers\niex\niwr", "IRM post-contraste.", "l'IRM du genou."):
+            self.assertFalse(hits(text), text)
+        for text in ("irm https://example.invalid/a", "iwr example.invalid/a", "irm $u", 'irm "example.invalid"',
+                     "irm -Uri x", "irm `\nhttps://example.invalid", "$x | iex", "iex $x", "$x |\niex"):
+            self.assertTrue(hits(text), text)
+
+    def test_local_config_references(self) -> None:
+        text = '{"model_type": "x", "limit": Infinity, "auto_map": {"AutoModel": "%s"}}'
+        for owner, severity in (("demo", "UNKLAR"), ("other", "AUFFÄLLIG")):
+            path = self.write("demo/repo/config.json", (text % (owner + "/base--m.Model")).encode())
+            cand, = gc.discover_candidates([("test", str(path))], mode="standard", explicit_mode=True)[0]
+            self.assertEqual(gc.scan_candidate_file(cand, mode="standard")["schweregrad"], severity)
+
+    def test_plain_zip_named_bin(self) -> None:
+        for name, member in (("map.bin", "map.bsp"), ("weights.bin", "archive/data.pkl")):
+            with zipfile.ZipFile(self.root / name, "w") as archive:
+                archive.writestr(member, pickle.dumps([1], 2))
+        self.write("broken.bin", b"PK\x03\x04" + bytes(64))
+        for explicit, expected in ((False, ["broken.bin", "weights.bin"]), (True, ["broken.bin", "map.bin", "weights.bin"])):
+            found, _ = gc.discover_candidates([("test", str(self.root))], mode="standard", explicit_mode=explicit)
+            self.assertEqual(sorted(Path(c.shown_path).name for c in found), expected)
 
     def test_unrelated_build_files(self) -> None:
         self.write("app.dill", b"\x90\xab\xcd\xef" + bytes(64))
