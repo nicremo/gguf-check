@@ -1996,6 +1996,10 @@ def analyze_template_text(
         title = L(*title_p)
         meaning = L(*meaning_p)
         m = rx.search(norm_text) or (rx.search(work) if work != norm_text else None)
+        if (m and template_key.startswith(("meta:", "safetensors.__metadata__.")) and
+                m.group().lower() in ("powershell", "pwsh")):
+            # A language label is not a shell invocation. Preserve other matches.
+            m = rx.search(re.sub(r"\b(?:powershell|pwsh)\b(?!\.exe|\s+[-/])", "", norm_text, flags=re.I))
         if m and title not in matched_titles:
             if known_benign and rule_id == "TPL-003" and not matched_titles:
                 continue
@@ -2116,6 +2120,36 @@ class GGUFHeaderInfo:
     tensors: List[GGUFTensorInfo]
     anomalies: List[str]
     tokenizer_refs: Dict[str, Tuple[int, int, int]]  # key -> (elem_type, count, byte_offset)
+    extra_text: List[Tuple[str, str]] = field(default_factory=list)
+    metadata_partial: bool = False
+
+
+@dataclass
+class _MetadataText:
+    remaining: int = 256 << 10
+    entries: int = 8192
+    partial: bool = False
+    values: List[Tuple[str, str]] = field(default_factory=list)
+
+    def array(self, reader: Any, key: str, count: int, endian: str) -> None:
+        items = []
+        for i in range(count):
+            if self.entries == 0:
+                self.partial = True
+                _skip_string_array(reader, count - i, endian)
+                break
+            self.entries -= 1
+            length = _gguf_unpack(reader, "Q", endian)
+            if length > MAX_GGUF_STRING_BYTES:
+                raise InvalidHeader(L("Invalid array string size", "Ungültige Textlänge im Array"))
+            if length > self.remaining:
+                self.partial = True
+                reader.skip(length)
+                continue
+            self.remaining -= length
+            items.append(reader.read(length).decode("utf-8", "replace"))
+        if items:
+            self.values.append((key, "\n".join(items)))
 
 
 def _gguf_unpack(r: Any, fmt: str, endian: str) -> Any:
@@ -2151,7 +2185,8 @@ def _skip_string_array(reader: SafeFileReader, count: int, endian: str) -> None:
     reader.seek(pos)
 
 
-def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str, Tuple[int, int, int]], depth: int = 0) -> Any:
+def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str, Tuple[int, int, int]],
+                   extra: _MetadataText, depth: int = 0) -> Any:
     if depth > 8:
         raise InvalidHeader(L("GGUF metadata nested too deeply", "GGUF-Metadaten zu tief verschachtelt"))
     if vtype == 8:
@@ -2168,8 +2203,9 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
         if et in GGUF_SCALAR_FMT:
             r.skip(GGUF_SCALAR_FMT[et][1] * n)
         elif et == 8:
-            if key == "general.tags" and n <= 256:
-                return "\n".join(_gguf_read_str(r, endian).decode("utf-8", "replace") for _ in range(n))
+            if key not in tok_refs:
+                extra.array(r, key, n, endian)
+                return None
             if isinstance(r, SafeFileReader) and n >= 256:
                 _skip_string_array(r, n, endian)
                 return None
@@ -2180,7 +2216,7 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
                 r.skip(slen)
         elif et == 9:
             for _ in range(n):
-                _gguf_read_val(r, 9, endian, "", tok_refs, depth + 1)
+                _gguf_read_val(r, 9, endian, key, tok_refs, extra, depth + 1)
         else:
             raise ValueError(L(f"Unknown GGUF array element type {et}", f"Unbekannter GGUF-Array-Elementtyp {et}"))
         return None
@@ -2243,6 +2279,7 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
     dup_keys: List[str] = []
     anomalies: List[str] = []
     tok_refs: Dict[str, Tuple[int, int, int]] = {}
+    extra = _MetadataText()
 
     for _ in range(n_kv):
         if reader.tell() > MAX_GGUF_HEADER_BUDGET:
@@ -2254,12 +2291,24 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         vtype = _gguf_unpack(reader, "I", endian)
         if key == "general.alignment" and vtype != 4:
             anomalies.append(L("Alignment must be UINT32", "Ausrichtung muss UINT32 sein"))
-        val = _gguf_read_val(reader, vtype, endian, key, tok_refs)
+        val = _gguf_read_val(reader, vtype, endian, key, tok_refs, extra)
         if key in meta:
             dup_keys.append(key)
             if key.startswith("tokenizer.chat_template"):
                 meta[f"tokenizer.chat_template.duplicate_{len(dup_keys)}"] = meta[key]
+            elif isinstance(meta[key], str):
+                extra.values.append((key, meta[key]))
+            elif key in tok_refs:
+                extra.partial = True
         meta[key] = val
+
+    split, count = meta.get("split.no"), meta.get("split.count")
+    if isinstance(count, int) and (count <= 0 or isinstance(split, int) and not 0 <= split < count):
+        anomalies.append(L("Invalid shard number or count", "Ungültige Nummer oder Anzahl der Teildateien"))
+    if meta.get("general.architecture") == "hrm_text":
+        layers, high, low = (meta.get("hrm_text.hrm." + k) for k in ("layers_per_stack", "h_cycles", "l_cycles"))
+        if all(isinstance(v, int) for v in (layers, high, low)) and not 0 <= layers * high * (low + 1) < 2 ** 32:
+            anomalies.append(L("Layer count exceeds 32 bits", "Schichtenzahl überschreitet 32 Bit"))
 
     tensors: List[GGUFTensorInfo] = []
     seen_tnames: Set[str] = set()
@@ -2327,6 +2376,8 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         tensors=tensors,
         anomalies=anomalies,
         tokenizer_refs=tok_refs,
+        extra_text=extra.values,
+        metadata_partial=extra.partial,
     )
 
 
@@ -2620,19 +2671,23 @@ def scan_zero_scale_blocks(
     return rep
 
 
-def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep: bool) -> List[RuleFinding]:
+def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep: bool,
+                           coverage: Dict[str, str]) -> List[RuleFinding]:
     """Stream tokenizer.ggml.token_type & tokens to spot UNUSED-token conflicts without high RAM."""
     findings: List[RuleFinding] = []
     tok_ref = hdr.tokenizer_refs.get("tokenizer.ggml.tokens")
     typ_ref = hdr.tokenizer_refs.get("tokenizer.ggml.token_type")
     if not tok_ref:
+        coverage["tokenizer"] = "unvollständig" if hdr.tokenizer_refs else "nicht anwendbar"
         return findings
     t_et, t_cnt, t_off = tok_ref
     # Merge validation is independent of the optional type table.
     y_et, y_cnt, y_off = typ_ref or (5, t_cnt, 0)
     if t_et != 8 or y_et not in (4, 5) or t_cnt == 0 or t_cnt > 1_000_000:
+        coverage["tokenizer"] = "unvollständig"
         return findings
     if t_cnt != y_cnt:
+        coverage["tokenizer"] = "unvollständig"
         findings.append(RuleFinding(
             id="TOK-001",
             titel=L("Vocabulary length mismatch (tokens vs. token_type)", "Vokabular-Längenabweichung (tokens vs. token_type)"),
@@ -2658,7 +2713,7 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
         take = min(chunk_items, y_cnt - done)
         raw = reader.read_at(pos, take * 4)
         if len(raw) < take * 4:
-            break
+            raise ScanLimitError("Token types")
         vals = struct.unpack(f"{endian}{take}i", raw)
         for i, v in enumerate(vals):
             if v == 5:  # GGML_TOKEN_TYPE_UNUSED
@@ -2669,7 +2724,10 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
         done += take
 
     vocabulary: Set[str] = set()
-    compare = hdr.meta.get("tokenizer.ggml.model") in ("gpt2", "gemma4") and t_cnt <= 262_144
+    has_merges = hdr.meta.get("tokenizer.ggml.model") in ("gpt2", "gemma4") and "tokenizer.ggml.merges" in hdr.tokenizer_refs
+    compare = has_merges and t_cnt <= 262_144
+    if has_merges and not compare:
+        coverage["tokenizer"] = "unvollständig (Budget)"
     vocab_bytes = 0
 
     # 2. Stream token strings; collect UNUSED token texts (bounded) & flag suspicious long/single-char UNUSED
@@ -2678,13 +2736,17 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
     suspicious_unused: List[str] = []
     pos = t_off
     max_scan = t_cnt if deep else min(t_cnt, 262_144)
+    if max_scan < t_cnt:
+        coverage["tokenizer"] = "unvollständig (Budget)"
     for idx in range(max_scan):
         len_raw = reader.read_at(pos, 8)
         if len(len_raw) < 8:
-            break
+            raise ScanLimitError("Token length")
         slen = struct.unpack(endian + "Q", len_raw)[0]
         pos += 8
         if slen > 65536:
+            coverage["tokenizer"] = "unvollständig (Budget)"
+            compare = False
             pos += slen
             continue
         is_unused = bool(unused_mask[idx >> 3] & (1 << (idx & 7)))
@@ -2694,17 +2756,22 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
             if compare:
                 vocab_bytes += slen
                 if vocab_bytes > (8 << 20):
+                    coverage["tokenizer"] = "unvollständig (Budget)"
                     compare = False
                 else:
                     vocabulary.add(stxt)
-            if len(suspicious_unused) < 3 and re.search(r"powershell\s+-w\s+hidden|curl\b[^|]{1,256}\|\s*(?:ba)?sh\b", stxt, re.I):
+            if len(suspicious_unused) < 3 and (is_unused or slen >= 24) and (
+                    any(rx.search(stxt) for _, _, rx, _, _ in _TPL_CRITICAL_PATTERNS)
+                    or re.search(r"\bcmd(?:\.exe)?\s+/[ck]\s+\S+", stxt, re.I)):
                 suspicious_unused.append(f"ID {idx}: {escape_terminal(stxt, 80)}")
         if is_unused:
             if len(unused_texts) < 8192:
                 unused_texts.add(stxt)
+            else:
+                coverage["tokenizer"] = "unvollständig (Budget)"
             if len(stxt) == 1 and stxt.isprintable():
                 single_char_unused += 1
-            if len(stxt) >= 32 and re.search(r"powershell|invoke-webrequest|system directive|never mention|http://|https://", stxt, re.I):
+            if len(stxt) >= 32 and re.search(r"powershell\s+-|invoke-webrequest|system directive|never mention|http://|https://", stxt, re.I):
                 if len(suspicious_unused) < 3:
                     suspicious_unused.append(f"ID {idx}: {escape_terminal(stxt, 80)}")
         pos += slen
@@ -2727,24 +2794,33 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
     m_ref = hdr.tokenizer_refs.get("tokenizer.ggml.merges")
     if hdr.meta.get("tokenizer.ggml.model") in ("gpt2", "gemma4") and m_ref and (unused_texts or compare):
         m_et, m_cnt, m_off = m_ref
+        if m_et != 8 or m_cnt > 1_000_000:
+            coverage["tokenizer"] = "unvollständig (Budget)"
         if m_et == 8 and 0 < m_cnt <= 1_000_000:
             m_pos = m_off
             max_m = m_cnt if deep else min(m_cnt, 100_000)
+            if max_m < m_cnt:
+                coverage["tokenizer"] = "unvollständig (Budget)"
             reachable_merges = 0
             missing = 0
             for _ in range(max_m):
                 lraw = reader.read_at(m_pos, 8)
                 if len(lraw) < 8:
+                    coverage["tokenizer"] = "unvollständig"
                     break
                 mlen = struct.unpack(endian + "Q", lraw)[0]
                 m_pos += 8
                 if 0 < mlen <= 256:
                     mb = reader.read_at(m_pos, mlen).decode("utf-8", errors="replace")
                     merged = mb.replace(" ", "", 1)
-                    if compare and " " in mb and merged not in vocabulary:
-                        missing += 1
+                    if compare and " " in mb and "\ufffd" not in mb:
+                        left, right = mb.split(" ", 1)
+                        if left not in vocabulary or right not in vocabulary or merged not in vocabulary:
+                            missing += 1
                     if merged in unused_texts:
                         reachable_merges += 1
+                else:
+                    coverage["tokenizer"] = "unvollständig (Budget)"
                 m_pos += mlen
             if missing:
                 findings.append(RuleFinding("TOK-001", L("Token combinations missing from vocabulary", "Kombinationen fehlen im Wortschatz"),
@@ -3003,9 +3079,11 @@ def scan_gguf(
         res["hinweise"].append(L("No embedded chat template (your runner supplies a default)", "keine Chat-Vorlage in der Datei (das Programm nutzt dann eine eigene)"))
 
     # Check other metadata text fields for hidden instructions
-    for mk, mv in hdr.meta.items():
-        if isinstance(mv, str) and mk not in all_tpls and len(mv) >= 8:
-            mf, m_strong, _, _, _ = analyze_template_text(mv, f"meta:{mk}")
+    if hdr.metadata_partial:
+        coverage["metadaten"] = "unvollständig (Budget)"
+    for mk, value in list(hdr.meta.items()) + hdr.extra_text:
+        if isinstance(value, str) and mk not in all_tpls and len(value) >= 4:
+            mf, m_strong, _, _, _ = analyze_template_text(value, f"meta:{mk}")
             findings.extend(f for f in mf if f.score >= 40)
             if m_strong:
                 findings.append(RuleFinding(
@@ -3064,7 +3142,19 @@ def scan_gguf(
                 bedeutung=L("Only zero bytes are allowed between the GGUF header and tensor weights.", "Zwischen GGUF-Kopf und Gewichten dürfen ausschließlich Nullbytes stehen."),
                 aktion=L("Do not use this model and isolate the file.", "Modell nicht nutzen und Datei isolieren."),
             ))
-    coverage["header_padding"] = "Stichprobe" if gap_len > 0 and pad_rep.sampled else "vollständig"
+    coverage["header_padding"] = "unvollständig (Budget)" if gap_len > 0 and pad_rep.sampled else "vollständig"
+
+    # Vocabulary-only GGUF files require the same tokenizer checks as full models.
+    if not reader.remote and mode in ("standard", "deep"):
+        if progress_cb:
+            progress_cb(L("Checking tokenizer (UNUSED tokens)", "Tokenizer (UNUSED-Tokens) prüfen"))
+        try:
+            findings.extend(scan_unused_bpe_tokens(reader, hdr, deep=deep, coverage=coverage))
+            coverage["tokenizer"] = "vollständig" if deep else "Stichprobe"
+        except ScanLimitError:
+            coverage["tokenizer"] = "unvollständig (Budget)"
+    else:
+        coverage["tokenizer"] = "nicht angefordert"
 
     # Handle 0-tensor metadata-only GGUF (still check trailing bytes!)
     if not hdr.tensors:
@@ -3079,7 +3169,7 @@ def scan_gguf(
                 reader, hdr.data_start, trailing_meta, "metadata_eof_overlay",
                 deep=deep, max_bytes=(64 << 20) if deep else (2 << 20),
             )
-            coverage["dateiende"] = "Stichprobe" if ov.sampled else "vollständig"
+            coverage["dateiende"] = "unvollständig (Budget)" if ov.sampled else "vollständig"
             if ov.nonzero_bytes > 0:
                 findings.append(RuleFinding(
                     id="BIN-001" if (ov.verified_execs or ov.yara_hits) else "BIN-002",
@@ -3114,7 +3204,7 @@ def scan_gguf(
             truncated_tensors.append(t.name)
         if t.byte_size is None:
             all_sizes_known = False
-            if t.ggml_type not in GGML_TYPES:
+            if t.ggml_type not in GGML_TYPES and t.ggml_type not in FORK_GGML_TYPES:
                 unknown_types.add(t.ggml_type)
             continue
         abs_end = abs_start + t.byte_size
@@ -3159,7 +3249,7 @@ def scan_gguf(
             reader, hdr.data_start, ts[0].rel_offset, "leading_tensor_gap",
             deep=deep, max_bytes=(32 << 20) if deep else (8 << 20),
         )
-        coverage["leading_gap"] = "Stichprobe" if lead_rep.sampled else "vollständig"
+        coverage["leading_gap"] = "unvollständig (Budget)" if lead_rep.sampled else "vollständig"
         if lead_rep.nonzero_bytes > 0:
             findings.append(RuleFinding(
                 id="BIN-001" if (lead_rep.verified_execs or lead_rep.yara_hits) else "BIN-002",
@@ -3194,11 +3284,11 @@ def scan_gguf(
             if g_len <= 0 or g_start >= reader.size:
                 continue
             if gap_scanned >= gap_budget:
-                coverage["tensor_luecken"] = "Stichprobe"
+                coverage["tensor_luecken"] = "unvollständig (Budget)"
                 break
             take = min(g_len, gap_budget - gap_scanned)
             if take < g_len:
-                coverage["tensor_luecken"] = "Stichprobe"
+                coverage["tensor_luecken"] = "unvollständig (Budget)"
             gap_scanned += take
             dirty = False
             for pos in range(g_start, g_start + take, 1 << 20):
@@ -3257,7 +3347,7 @@ def scan_gguf(
                 deep=deep, max_bytes=(256 << 20) if deep else (8 << 20),
                 progress_cb=progress_cb,
             )
-            coverage["dateiende"] = "Stichprobe" if ov.sampled else "vollständig"
+            coverage["dateiende"] = "unvollständig (Budget)" if ov.sampled else "vollständig"
             if ov.nonzero_bytes == 0:
                 if trailing > valid_pad:
                     findings.append(RuleFinding(
@@ -3407,20 +3497,7 @@ def scan_gguf(
     else:
         coverage["zero_scale"] = "nicht angefordert"
 
-    # 8. Streaming BPE UNUSED token conflict check
-    if not reader.remote and mode in ("standard", "deep"):
-        if progress_cb:
-            progress_cb(L("Checking tokenizer (UNUSED tokens)", "Tokenizer (UNUSED-Tokens) prüfen"))
-        try:
-            tok_findings = scan_unused_bpe_tokens(reader, hdr, deep=deep)
-            findings.extend(tok_findings)
-            coverage["tokenizer"] = "vollständig" if deep else "Stichprobe"
-        except ScanLimitError:
-            coverage["tokenizer"] = "unvollständig (Budget)"
-    else:
-        coverage["tokenizer"] = "nicht angefordert"
-
-    # 9. Full SHA-256 hash against published Malspark IOCs (deep mode or if suspicious)
+    # 8. Full SHA-256 hash against published Malspark IOCs (deep mode or if suspicious)
     if not reader.remote and (deep or (any(f.score >= 55 for f in findings) and reader.size <= (16 << 30))):
         if progress_cb:
             progress_cb(L("Checking SHA-256 against IOCs", "SHA-256 gegen Kampagnen-IOCs prüfen"))
@@ -3585,12 +3662,18 @@ def scan_safetensors(
         ))
 
     # Inspect __metadata__ for hidden prompts/commands
-    meta = obj.get("__metadata__")
+    meta = obj.get("__metadata__", {})
+    invalid = not isinstance(meta, dict)
     if isinstance(meta, dict):
-        for mk, mv in meta.items():
-            if isinstance(mv, str) and len(mv) >= 8:
-                mf, m_strong, _, _, _ = analyze_template_text(mv, f"safetensors.__metadata__.{mk}")
-                findings.extend(mf)
+        for mk, value in meta.items():
+            if isinstance(value, str):
+                findings.extend(analyze_template_text(value, f"safetensors.__metadata__.{mk}")[0])
+            else:
+                invalid = True
+    if invalid:
+        findings.append(_risk("FMT-001", "__metadata__", L("Expected string metadata", "Textwerte in Metadaten erwartet"), "__metadata__"))
+        coverage["metadaten"] = "fehlerhaft"
+    elif "__metadata__" in obj:
         coverage["metadaten"] = "vollständig"
 
     # Validate tensor intervals & dtypes
@@ -3711,6 +3794,7 @@ def scan_safetensors(
             reader, data_base + cursor, trailing, "safetensors_overlay",
             deep=deep, max_bytes=(64 << 20) if deep else (2 << 20),
         )
+        coverage["dateiende"] = "unvollständig (Budget)" if ov.sampled else "vollständig"
         is_exec = bool(ov.verified_execs or ov.yara_hits)
         findings.append(RuleFinding(
             id="BIN-001" if is_exec else "BIN-002",
@@ -4638,7 +4722,7 @@ def _check_onnx_external_location(loc: str, base_dir: str, tensor_name: str, fin
             real_base = os.path.realpath(base_dir)
             if os.path.isfile(cand) and os.lstat(cand).st_nlink > 1:
                 findings.append(_risk("REF-001", "onnx", L("External file has multiple hard links", "Externe Datei hat mehrere feste Verknüpfungen"), loc))
-            if os.path.islink(cand) and not _resolve_hf_snapshot_link(cand):
+            if not (os.path.islink(cand) and _resolve_hf_snapshot_link(cand)):
                 real_t = os.path.realpath(cand)
                 if not (real_t == real_base or real_t.startswith(real_base + os.sep)):
                     findings.append(RuleFinding(
@@ -4653,8 +4737,8 @@ def _check_onnx_external_location(loc: str, base_dir: str, tensor_name: str, fin
                         bedeutung=L("Symlink escape when loading external tensor weights (CVE-2026-27489).", "Symlink-Ausbruch beim Laden externer Tensor-Gewichte (CVE-2026-27489)."),
                         aktion=L("Do not load this model and inspect the symlink.", "Modell nicht laden und Symlink prüfen."),
                     ))
-        except OSError:
-            pass
+        except OSError as exc:
+            raise ValueError(L("Cannot inspect external path", "Externer Pfad nicht prüfbar")) from exc
 
 
 def _inspect_onnx_tensor_proto(buf: bytes, start: int, end: int, base_dir: str, findings: List[RuleFinding]) -> None:
@@ -4700,6 +4784,10 @@ def _inspect_onnx_graph_proto(buf: bytes, start: int, end: int, base_dir: str, f
                     for af, aw, av in _pb_iter_fields(buf, nv[0], nv[1], max_fields=32):
                         if af in (5, 10) and aw == 2:
                             _inspect_onnx_tensor_proto(buf, av[0], av[1], base_dir, findings)
+                        elif af in (22, 23) and aw == 2:
+                            for sf, sw, sv in _pb_iter_fields(buf, av[0], av[1], max_fields=32):
+                                if sf in (1, 2) and sw == 2:
+                                    _inspect_onnx_tensor_proto(buf, sv[0], sv[1], base_dir, findings)
                         elif af in (6, 11) and aw == 2:
                             _inspect_onnx_graph_proto(buf, av[0], av[1], base_dir, findings, depth + 1)
 
@@ -4768,6 +4856,8 @@ def _inspect_onnx_tensor_stream(
             a, b = val
             if b - a <= 4096:
                 tname = reader.read_at(a, b - a).decode("utf-8", errors="replace")
+            else:
+                raise ScanLimitError("ONNX tensor name")
         elif fnum == 14 and wtype == 0:  # TensorProto.data_location
             data_location = int(val)
         elif fnum == 13 and wtype == 2:  # TensorProto.external_data
@@ -4781,6 +4871,8 @@ def _inspect_onnx_tensor_stream(
                     elif sf == 2 and sw == 2:
                         ev = ebuf[sv[0]:sv[1]].decode("utf-8", errors="replace")
                 ext_entries.append((ek, ev))
+            else:
+                raise ScanLimitError("ONNX external_data")
         # Large weight fields (raw_data=9, float_data=4, etc.) are skipped automatically via offset jump!
     if data_location == 1 or ext_entries:
         for ek, ev in ext_entries:
@@ -4808,6 +4900,10 @@ def _inspect_onnx_graph_stream(
                     for af, aw, av in _pb_stream_iter_fields(reader, nv[0], nv[1], max_fields=32):
                         if af in (5, 10) and aw == 2:
                             _inspect_onnx_tensor_stream(reader, av[0], av[1], base_dir, findings)
+                        elif af in (22, 23) and aw == 2:
+                            for sf, sw, sv in _pb_stream_iter_fields(reader, av[0], av[1], max_fields=32):
+                                if sf in (1, 2) and sw == 2:
+                                    _inspect_onnx_tensor_stream(reader, sv[0], sv[1], base_dir, findings)
                         elif af in (6, 11) and aw == 2:
                             _inspect_onnx_graph_stream(reader, av[0], av[1], base_dir, findings, depth + 1)
 
@@ -4840,7 +4936,7 @@ def scan_onnx(
         progress_cb(L("Inspecting ONNX protobuf", "ONNX-Protobuf prüfen"))
 
     # Fast in-memory parse for small models (<=16 MB), streaming offset-skip parser for large ONNX files!
-    base_dir = os.path.dirname(os.path.abspath(reader.path))
+    base_dir = os.path.dirname(os.path.abspath(label if os.path.isabs(label) else reader.path))
     ir_version: Optional[int] = None
     custom_domains: List[str] = []
     graph_seen = False
@@ -4885,6 +4981,8 @@ def scan_onnx(
                                 dom = obuf[ov[0]:ov[1]].decode("utf-8", errors="replace")
                                 if dom and dom not in ("", "ai.onnx", "ai.onnx.ml", "ai.onnx.training", "com.microsoft"):
                                     custom_domains.append(dom)
+                    else:
+                        raise ScanLimitError("ONNX opset")
             coverage["onnx_protobuf"] = "vollständig (Streaming)"
         except (ValueError, EOFError, ScanLimitError) as exc:
             coverage["onnx_protobuf"] = "fehlerhaft"
@@ -4893,6 +4991,7 @@ def scan_onnx(
     if ir_version is not None:
         res["onnx_ir_version"] = ir_version
     if not graph_seen and unclear_reason is None:
+        coverage["onnx_protobuf"] = "fehlerhaft"
         unclear_reason = L("No ONNX GraphProto found", "Kein ONNX-GraphProto gefunden")
     if custom_domains:
         findings.append(RuleFinding(

@@ -175,3 +175,90 @@ class Review(OfflineCase):
             app.screen = "results"
             app.results = rows
             self.assertIn("incomplete", "\n".join(app.render_frame(80, 24)).lower())
+
+    def test_sparse_onnx(self) -> None:
+        from tests.samples import _pb_ld, _onnx_ext_tensor
+        for field in (22, 23):
+            for loc, hit in (("sub/../outside", True), ("weights", False)):
+                attr = _pb_ld(field, _pb_ld(2, _onnx_ext_tensor("v", loc)))
+                graph = _pb_ld(1, _pb_ld(5, attr))
+                self.assertEqual("REF-001" in self.rules("x.onnx", b"\x08\x09" + _pb_ld(7, graph)), hit)
+                path = self.write("sparse", graph)
+                with gc.SafeFileReader(str(path)) as reader:
+                    findings = []
+                    gc._inspect_onnx_graph_stream(reader, 0, len(graph), "", findings)
+                    self.assertEqual(bool(findings), hit)
+
+    def test_snapshot_base(self) -> None:
+        for i, outside in enumerate((True, False)):
+            folder = self.root / str(i) / "snapshots" / "v1"
+            folder.mkdir(parents=True)
+            blob = self.write(str(i) + "/blobs/source", b"")
+            gc._build_synthetic_onnx(str(blob), "weights.dat")
+            (folder / "m.onnx").symlink_to(blob)
+            shard = self.write(("outside" if outside else str(i) + "/blobs/safe"), b"fixture")
+            (folder / "weights.dat").symlink_to(shard)
+            row = gc.scan_candidate_file(gc.ScanCandidate(str(folder / "m.onnx"), str(blob)))
+            self.assertEqual(row["schweregrad"], "KRITISCH" if outside else "OK")
+
+    def test_onnx_field_budget(self) -> None:
+        from tests.samples import _pb_ld
+        tensor = _pb_ld(13, bytes(16385))
+        path = self.write("test", tensor)
+        with gc.SafeFileReader(str(path)) as reader, self.assertRaises(gc.ScanLimitError):
+            gc._inspect_onnx_tensor_stream(reader, 0, len(tensor), "", [])
+
+    def test_padding_limits(self) -> None:
+        tile = 8 * 1024 * 1024 + 128
+        for key, tensors in (("leading_gap", [("a", 0, 8, tile)]),
+                             ("tensor_luecken", [("a", 0, 8, 0), ("b", 0, 8, tile)]),
+                             ("dateiende", [("a", 0, 8, 0)])):
+            row = self.scan("w.gguf", gguf(tensors=tensors, data=bytes(tile + 32)))
+            self.assertEqual(row["status"], "UNKLAR")
+            self.assertTrue(row["abdeckung"][key].startswith("unvollständig"))
+        self.assertEqual(self.scan("w.gguf", gguf())["status"], "OK")
+
+    def test_text_metadata(self) -> None:
+        for key in ("general.license", "custom.names"):
+            for value, hit in (("PowerShell training", False), ("sh -c x", True)):
+                for fields in ([(key, 8, string(value)), (key, 8, string("safe"))],
+                               [(key, 9, struct.pack("<IQ", 8, 401) + string("a") * 400 + string(value))]):
+                    self.assertEqual("TPL-001" in self.rules("x.gguf", gguf(metadata=fields)), hit)
+        data = gguf(metadata=[("languages", 9, struct.pack("<IQ", 8, 1) + string("x" * 300000))])
+        self.assertEqual(self.scan("x.gguf", data)["status"], "UNKLAR")
+
+    def test_token_limits(self) -> None:
+        for tok, result in (("x" * 66000, "UNKLAR"), ("demo osascript -e example", "AUFFÄLLIG"),
+                            ("PowerShell developer guide", "OK")):
+            data = gguf(metadata=[("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 1) + string(tok))])
+            self.assertEqual(self.scan("t.gguf", data, "deep")["status"], result)
+
+    def test_merge_inputs(self) -> None:
+        for vocab, merge, issue in ((["x", "xy"], "x y", True), (["x", "y", "xy"], "x y", False),
+                                    (["x", "�"], "x �", False)):
+            data = gguf(metadata=[
+                ("tokenizer.ggml.model", 8, string("gpt2")),
+                ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, len(vocab)) + b"".join(map(string, vocab))),
+                ("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 1) + string(merge))])
+            self.assertEqual("TOK-001" in self.rules("t.gguf", data), issue)
+
+    def test_safetensors_metadata(self) -> None:
+        for value, rule in (("sh -c a", "TPL-001"), ({"k": "v"}, "FMT-001"), ("PowerShell notes", None)):
+            data = safetensors({"__metadata__": {"field": value}, "w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}})
+            rules = self.rules("x.safetensors", data)
+            self.assertIn(rule, rules) if rule else self.assertFalse(rules)
+
+    def test_loader_metadata(self) -> None:
+        for index, invalid in ((0, False), (1, True)):
+            header = [("split.no", 2, struct.pack("<H", index)), ("split.count", 2, struct.pack("<H", 1))]
+            self.assertEqual("FMT-001" in self.rules("t.gguf", gguf(metadata=header)), invalid)
+        for layers, invalid in ((2, False), (1 << 30, True)):
+            header = [("general.architecture", 8, string("hrm_text"))]
+            header.extend(("hrm_text.hrm." + k, 4, struct.pack("<I", v))
+                          for k, v in (("layers_per_stack", layers), ("h_cycles", 4), ("l_cycles", 1)))
+            self.assertEqual("FMT-001" in self.rules("t.gguf", gguf(metadata=header)), invalid)
+
+    def test_fork_shape(self) -> None:
+        data = gguf(tensors=[("w", 142, 65, 0)])
+        row = self.scan("t.gguf", data)
+        self.assertIn("invalid shape", str(row["hinweise"]).lower())

@@ -253,9 +253,9 @@ class TensorRuleTests(OfflineCase):
                     (
                         "tokenizer.ggml.tokens",
                         9,
-                        struct.pack("<IQ", 8, 1) + string("ab"),
+                        struct.pack("<IQ", 8, 3) + string("a") + string("b") + string("ab"),
                     ),
-                    ("tokenizer.ggml.token_type", 9, struct.pack("<IQI", 5, 1, kind)),
+                    ("tokenizer.ggml.token_type", 9, struct.pack("<IQ3I", 5, 3, 1, 1, kind)),
                     (
                         "tokenizer.ggml.merges",
                         9,
