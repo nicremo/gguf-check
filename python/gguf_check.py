@@ -561,7 +561,7 @@ def escape_terminal(text: str, max_len: int = 240, keep_newline: bool = False) -
     out: List[str] = []
     for ch in text:
         o = ord(ch)
-        if ch == "\t" or (ch == "\n" and keep_newline):
+        if ch == "\n" and keep_newline:
             out.append(ch)
         elif ch == "\n":
             out.append("\\n")
@@ -823,7 +823,9 @@ def check_cloud_placeholder(path: str, st: Optional[os.stat_result] = None) -> O
             return None
     elif os.name == "nt":
         try:
-            attrs = ctypes.windll.kernel32.GetFileAttributesW(win_long_path(path))
+            get_attrs = ctypes.windll.kernel32.GetFileAttributesW
+            get_attrs.restype = ctypes.c_uint32
+            attrs = get_attrs(win_long_path(path))
             if attrs == 0xFFFFFFFF:
                 return None
             # RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE
@@ -838,7 +840,9 @@ def is_windows_reparse_point(path: str) -> bool:
     if os.name != "nt":
         return False
     try:
-        attrs = ctypes.windll.kernel32.GetFileAttributesW(win_long_path(path))
+        get_attrs = ctypes.windll.kernel32.GetFileAttributesW
+        get_attrs.restype = ctypes.c_uint32
+        attrs = get_attrs(win_long_path(path))
         return attrs != 0xFFFFFFFF and bool(attrs & 0x00000400)
     except Exception:
         return False
@@ -925,7 +929,11 @@ class SafeFileReader:
         self.changed_during_scan = False
         self._pos = 0
 
+    stop_event: Optional[threading.Event] = None
+
     def _check_budget(self, extra: int = 0) -> None:
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise ScanLimitError(L("Scan cancelled", "Prüfung abgebrochen"))
         if self.deadline is not None and time.monotonic() > self.deadline:
             raise ScanLimitError(L("Per-file time budget exceeded", "Zeitbudget für diese Datei überschritten"))
         if self.byte_budget is not None and (self.bytes_read + extra) > self.byte_budget:
@@ -1064,12 +1072,18 @@ def http_fetch_range_strict(
         total_size: Optional[int] = None
         if status == 206:
             cr = resp.headers.get("Content-Range", "")
-            m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr.strip())
+            m = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr.strip())
             if not m or int(m.group(1)) != start:
                 raise RuntimeError(L(f"Invalid Content-Range header from server: {cr!r}", f"Ungültiger Content-Range-Header vom Server: {cr!r}"))
             if m.group(3).isdigit():
                 total_size = int(m.group(3))
+            last = int(m.group(2))
+            limit = end_inclusive if total_size is None else min(end_inclusive, total_size - 1)
+            if last != limit or last < start:
+                raise RuntimeError(L("Unexpected end of requested range", "Unerwartetes Ende des angeforderten Bereichs"))
             data = resp.read(expected + 1)
+            if len(data) != last - start + 1:
+                raise RuntimeError(L("Incomplete range response", "Unvollständige Teilantwort"))
             if len(data) > expected:
                 raise RuntimeError(L("Server returned more bytes than requested", "Server lieferte mehr Bytes als angefordert"))
             return data, total_size
@@ -1083,6 +1097,8 @@ def http_fetch_range_strict(
                     L("Server ignored HTTP Range request (HTTP 200); aborted to avoid full download", "Server ignoriert HTTP-Range-Anfrage (HTTP 200); Abbruch zum Schutz vor Volldownload")
                 )
             data = resp.read(expected + 1)
+            if total_size is not None and len(data) != total_size:
+                raise RuntimeError(L("Incomplete HTTP response", "Unvollständige HTTP-Antwort"))
             if len(data) > expected:
                 raise RuntimeError(
                     L("Server ignored HTTP Range request (response too large); aborted", "Server ignoriert HTTP-Range-Anfrage (Antwort zu groß); Abbruch vor Volldownload")
@@ -2963,7 +2979,8 @@ def scan_gguf(
     if not hdr.tensors:
         res["hinweise"].append(L("No tensors (metadata-only file)", "keine Tensoren, nur Metadaten"))
         trailing_meta = reader.size - hdr.data_start
-        if trailing_meta < 0:
+        # A vocabulary-only file may end exactly at its last metadata value.
+        if trailing_meta < 0 and reader.size != hdr.header_end:
             coverage["header_padding"] = "unvollständig"
         res["bytes_hinter_letztem_tensor"] = max(0, trailing_meta)
         if trailing_meta > 0:
@@ -4044,6 +4061,38 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
     return findings, coverage, ops
 
 
+class _ArchiveView:
+    """Seekable adapter so ZIP and TAR reads share the scanner deadline and byte budget."""
+
+    def __init__(self, reader: SafeFileReader) -> None:
+        self.reader = reader
+        self.pos = 0
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.pos
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        origin = (0, self.pos, self.reader.size)[whence]
+        if origin + offset < 0:
+            raise OSError("Invalid archive offset")
+        self.pos = origin + offset
+        return self.pos
+
+    def read(self, size: int = -1) -> bytes:
+        remain = max(0, self.reader.size - self.pos)
+        count = remain if size < 0 else min(size, remain)
+        if count > MAX_ARCHIVE_MEMBER_BYTES:
+            raise ScanLimitError("Archive read limit")
+        if not count:
+            return b""
+        data = self.reader.read_at(self.pos, count)
+        self.pos += len(data)
+        return data
+
+
 def scan_pickle_or_pytorch(
     reader: SafeFileReader,
     label: str,
@@ -4076,7 +4125,7 @@ def scan_pickle_or_pytorch(
     if head.startswith(b"PK\x03\x04") or (label.lower().endswith((".pt", ".bin", ".ckpt", ".pth", ".npz")) and b"PK\x05\x06" in reader.read_at(max(0, reader.size - 65557), 65557)):
         res["format"] = "PyTorch-ZIP" if not label.lower().endswith(".npz") else "NumPy-NPZ"
         try:
-            with zipfile.ZipFile(reader._f, "r") as zf:
+            with zipfile.ZipFile(_ArchiveView(reader), "r") as zf:
                 infos = zf.infolist()
                 if len(infos) > MAX_ARCHIVE_MEMBERS:
                     coverage["zip_mitglieder"] = "unvollständig (Mitglieder-Limit)"
@@ -4112,7 +4161,6 @@ def scan_pickle_or_pytorch(
                         with zf.open(zi, "r") as mf:
                             pdata = mf.read(MAX_ARCHIVE_MEMBER_BYTES + 1)
                         decompressed += len(pdata)
-                        reader.bytes_read += len(pdata)
                         pf, pcov, _ = analyze_pickle_bytes(pdata, region=f"zip:{zname}")
                         findings.extend(pf)
                         coverage[f"pickle:{zname}"] = pcov
@@ -4120,7 +4168,6 @@ def scan_pickle_or_pytorch(
                         if zi.file_size <= MAX_ARCHIVE_MEMBER_BYTES:
                             with zf.open(zi, "r") as mf:
                                 ndata = mf.read(min(zi.file_size, 4 << 20))
-                            reader.bytes_read += len(ndata)
                             nf, ncov = _inspect_npy_bytes(ndata, region=f"zip:{zname}")
                             findings.extend(nf)
                             coverage[f"npy:{zname}"] = ncov
@@ -4166,11 +4213,16 @@ def scan_pickle_or_pytorch(
                 with gzip.GzipFile(fileobj=io.BytesIO(raw_comp)) as gz:
                     decomp = gz.read(MAX_PICKLE_BYTES)
             elif head.startswith(b"BZh"):
-                decomp = bz2.decompress(raw_comp)[:MAX_PICKLE_BYTES]
+                decoder = bz2.BZ2Decompressor()
+                decomp = decoder.decompress(raw_comp, max_length=MAX_PICKLE_BYTES)
+                if not decoder.eof or decoder.unused_data:
+                    coverage["dekompression"] = "unvollständig (Budget)"
             elif head.startswith(b"\xfd7zXZ\x00"):
                 decomp = lzma.LZMADecompressor(memlimit=64 << 20).decompress(raw_comp, max_length=MAX_PICKLE_BYTES)
             else:
                 decomp = zlib.decompressobj().decompress(raw_comp, MAX_PICKLE_BYTES)
+            if len(raw_comp) < reader.size or not decomp or len(decomp) >= MAX_PICKLE_BYTES:
+                coverage["dekompression"] = "unvollständig (Budget)"
         except Exception as exc:
             unclear_reason = L(f"Compressed stream unreadable: {exc}", f"Komprimierter Stream nicht vollständig lesbar: {exc}")
             coverage["dekompression"] = "fehlerhaft"
@@ -4690,10 +4742,21 @@ def scan_keras_zip(
     if progress_cb:
         progress_cb(L("Inspecting Keras config.json", "Keras-ZIP config.json prüfen"))
     try:
-        with zipfile.ZipFile(reader._f, "r") as zf:
+        with zipfile.ZipFile(_ArchiveView(reader), "r") as zf:
             infos = zf.infolist()
+            if len(infos) > MAX_ARCHIVE_MEMBERS:
+                coverage["zip"] = "unvollständig (Mitglieder-Limit)"
+            expanded = 0
             config_found = False
             for zi in infos[:MAX_ARCHIVE_MEMBERS]:
+                if zi.flag_bits & 1:
+                    coverage[zi.filename] = "verschlüsselt"
+                    continue
+                if zi.filename.endswith((".pkl", ".json", ".pickle", ".dill")):
+                    expanded += zi.file_size
+                    if expanded > MAX_ARCHIVE_TOTAL_BYTES:
+                        coverage[zi.filename] = "unvollständig (Budget)"
+                        continue
                 zname = zi.filename
                 if ".." in zname.replace("\\", "/").split("/") or zname.startswith(("/", "\\")):
                     findings.append(RuleFinding(
@@ -4712,7 +4775,6 @@ def scan_keras_zip(
                 if zname in ("config.json", "metadata.json") and zi.file_size <= MAX_JSON_CONFIG_BYTES:
                     with zf.open(zi, "r") as mf:
                         raw = mf.read(MAX_JSON_CONFIG_BYTES + 1)
-                    reader.bytes_read += len(raw)
                     if len(raw) > MAX_JSON_CONFIG_BYTES:
                         coverage[zname] = "unvollständig (Budget)"
                         continue
@@ -5075,8 +5137,10 @@ def scan_archive_safe(
     if head.startswith(b"PK\x03\x04"):
         res["format"] = "ZIP-Archiv"
         try:
-            with zipfile.ZipFile(reader._f, "r") as zf:
+            with zipfile.ZipFile(_ArchiveView(reader), "r") as zf:
                 infos = zf.infolist()
+                if len(infos) > MAX_ARCHIVE_MEMBERS:
+                    coverage["zip"] = "unvollständig (Mitglieder-Limit)"
                 names = [zi.filename.lower() for zi in infos[:MAX_ARCHIVE_MEMBERS]]
                 # Delegate PyTorch ZIP / Keras ZIP directly to specialized scanners!
                 if any(n.endswith("/data.pkl") or n == "data.pkl" for n in names):
@@ -5099,6 +5163,8 @@ def scan_archive_safe(
                             bedeutung=L("Archive entry tries to write outside the extraction folder.", "Archivpfad versucht, beim Entpacken außerhalb des Zielordners zu schreiben."),
                             aktion=L("Do not extract this archive.", "Archiv nicht entpacken."),
                         ))
+                    if zi.flag_bits & 1:
+                        coverage[zn] = "verschlüsselt"
                     if zi.flag_bits & 0x1 or zi.is_dir():
                         continue
                     if ln.endswith((".pt", ".pkl", ".pickle", ".jinja")) or os.path.basename(ln) in ("tokenizer_config.json", "chat_template.json", "modelfile"):
@@ -5106,7 +5172,6 @@ def scan_archive_safe(
                             with zf.open(zi, "r") as mf:
                                 mdata = mf.read(MAX_ARCHIVE_MEMBER_BYTES)
                             decompressed += len(mdata)
-                            reader.bytes_read += len(mdata)
                             inspected_members += 1
                             if ln.endswith(".pt") and mdata.startswith(b"PK"):
                                 with zipfile.ZipFile(io.BytesIO(mdata)) as nested:
@@ -5121,11 +5186,13 @@ def scan_archive_safe(
                                         pf, coverage[zn], _ = analyze_pickle_bytes(inner, region=zn)
                                         findings.extend(pf)
                             elif ln.endswith((".pt", ".pkl", ".pickle")):
-                                pf, _, _ = analyze_pickle_bytes(mdata, region=f"zip:{zn}")
+                                pf, coverage[zn], _ = analyze_pickle_bytes(mdata, region=f"zip:{zn}")
                                 findings.extend(pf)
                             else:
                                 tf, _, _, _, _ = analyze_template_text(mdata.decode("utf-8", errors="replace"), f"zip:{zn}")
                                 findings.extend(tf)
+                        else:
+                            coverage[zn] = "unvollständig (Budget)"
                 coverage["zip_mitglieder"] = f"vollständig ({inspected_members} relevante Mitglieder)"
         except zipfile.BadZipFile as exc:
             coverage["zip"] = "fehlerhaft"
@@ -5134,7 +5201,7 @@ def scan_archive_safe(
         res["format"] = "TAR-Archiv"
         try:
             reader.seek(0)
-            with tarfile.open(fileobj=reader._f, mode="r:*") as tf:
+            with tarfile.open(fileobj=_ArchiveView(reader), mode="r:*") as tf:
                 decompressed = 0
                 count = 0
                 for member in tf:
@@ -5160,7 +5227,6 @@ def scan_archive_safe(
                             if ef is not None:
                                 mdata = ef.read(MAX_ARCHIVE_MEMBER_BYTES)
                                 decompressed += len(mdata)
-                                reader.bytes_read += len(mdata)
                                 if ln.endswith((".pkl", ".pickle")):
                                     pf, _, _ = analyze_pickle_bytes(mdata, region=f"tar:{mn}")
                                     findings.extend(pf)
@@ -5318,6 +5384,7 @@ def scan_candidate_file(
     max_file_seconds: float = 120.0,
     max_zero_scale_mb: int = 256,
     progress_cb: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Open candidate safely, identify format, run format-specific analyzer, attach provenance."""
     deadline = time.monotonic() + (max_file_seconds if mode != "deep" else max(max_file_seconds, 1800.0))
@@ -5329,6 +5396,7 @@ def scan_candidate_file(
             deadline=deadline,
             byte_budget=byte_budget,
         ) as reader:
+            reader.stop_event = stop_event
             head = reader.read_at(0, 4096)
             fmt = cand.fmt_hint if cand.fmt_hint != "auto" else (sniff_format_from_bytes(head, cand.shown_path, reader.size) or "unknown")
             reader.seek(0)
@@ -5411,6 +5479,11 @@ def scan_candidate_file(
                     res["schweregrad"] = "AUFFÄLLIG"
                 res["risiko_score"] = max(res.get("risiko_score") or 0, rf.score)
             return res
+    except ScanLimitError as exc:
+        return _finalize_artifact_result(
+            {"datei": cand.shown_path, "pfad": cand.real_path, "format": cand.fmt_hint,
+             "groesse": reader.size, "gelesene_bytes": reader.bytes_read, "herkunft": {}},
+            [], {"zugriff": "unvollständig (Budget)"}, unclear_reason=str(exc))
     except Exception as exc:
         try:
             sz = os.lstat(cand.real_path).st_size
@@ -6491,12 +6564,13 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
     ]
     mcp_checked = 0
     mcp_notes: List[str] = []
+    mcp_errors: List[str] = []
     for mlabel, mpath in mcp_paths:
         if not os.path.isfile(mpath):
             continue
         cfg = _safe_read_small_json(mpath)
         if cfg is None:
-            mcp_notes.append(L(f"{mlabel}: not strict JSON", f"{mlabel}: nicht als striktes JSON lesbar"))
+            mcp_errors.append(L(f"{mlabel}: not strict JSON", f"{mlabel}: nicht als striktes JSON lesbar"))
             continue
         mcp_checked += 1
         servers = cfg.get("mcpServers") if isinstance(cfg.get("mcpServers"), dict) else {}
@@ -6507,6 +6581,8 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
             ]
             if shell_srv:
                 mcp_notes.append(f"{mlabel}: Shell-MCP-Server aktiv ({', '.join(shell_srv[:3])})")
+    if mcp_errors:
+        results.append(HostCheckResult("AI-MCP", L("MCP configuration", "MCP-Konfiguration"), L("All", "Alle"), "FEHLER", "; ".join(mcp_errors)))
     if mcp_notes:
         rf = RuleFinding(
             id="HOST-001", titel=L("Agent/MCP config exposes shell access", "Agenten-/MCP-Konfiguration mit Shell-Zugriff"),
@@ -6516,7 +6592,7 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
             aktion=L("Keep command approval (human-in-the-loop) enabled in your agent.", "Befehls-Bestätigung (Human-in-the-Loop) im Agenten aktiviert lassen."),
         )
         results.append(HostCheckResult("AI-MCP", L("AI runner MCP configs", "KI-Runner MCP-Konfigurationen"), L("All", "Alle"), "HINWEIS", "; ".join(mcp_notes), regeln=[rf]))
-    else:
+    elif not mcp_errors:
         results.append(HostCheckResult("AI-MCP", L("AI runner MCP configs", "KI-Runner MCP-Konfigurationen"), L("All", "Alle"), "FERTIG", L(f"{mcp_checked} config(s) checked, no direct shell server", f"{mcp_checked} Konfigurationen geprüft, keine direkte Shell-Bindung")))
 
     return results
@@ -6558,9 +6634,30 @@ def scan_hf_remote(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     api = f"https://huggingface.co/api/models/{repo}/tree/{urllib.parse.quote(revision, safe='')}?recursive=1"
-    req = urllib.request.Request(api, headers=headers)
-    with _HTTP_OPENER.open(req, timeout=45) as resp:
-        tree = json.loads(resp.read(16 << 20).decode("utf-8", errors="replace"))
+    tree: List[Any] = []
+    remaining = 16 << 20
+    page = api
+    # Follow only same-tree links. Never forward a token to a server-supplied host.
+    for _ in range(16):
+        req = urllib.request.Request(page, headers=headers)
+        with _HTTP_OPENER.open(req, timeout=45) as resp:
+            body = resp.read(remaining + 1)
+            remaining -= len(body)
+            if remaining < 0:
+                raise ScanLimitError("HF tree budget")
+            batch = json.loads(body.decode("utf-8"))
+            if not isinstance(batch, list):
+                raise ValueError("Invalid HF tree")
+            tree.extend(batch)
+            link = getattr(resp, "headers", {}).get("Link", "")
+        match = re.search(r'<([^>]+)>;\s*rel="next"', link)
+        if not match:
+            break
+        page = match[1]
+        if not page.startswith(api.split("?", 1)[0] + "?"):
+            raise ValueError("Invalid HF tree link")
+    else:
+        raise ScanLimitError("HF tree page limit")
 
     results: List[Dict[str, Any]] = []
     if not isinstance(tree, list):
@@ -6620,6 +6717,14 @@ def scan_hf_remote(
                             if isinstance(ct, str) and ct.strip():
                                 tf, _, _, _, _ = analyze_template_text(ct, f"{path}:chat_template")
                                 r_findings.extend(tf)
+                            if isinstance(ct, (list, dict)):
+                                named = list(ct.values()) if isinstance(ct, dict) else ct
+                                for idx, entry in enumerate(named[:64]):
+                                    template = entry.get("template") if isinstance(entry, dict) else entry
+                                    if isinstance(template, str):
+                                        r_findings.extend(analyze_template_text(template, f"{path}:{idx}")[0])
+                                if len(named) > 64:
+                                    raise ScanLimitError("Template limit")
                             if os.path.basename(low) == "config.json" and isinstance(obj.get("auto_map"), dict) and obj["auto_map"]:
                                 r_findings.append(RuleFinding(
                                     id="REPO-001", titel=L("Remote model requires custom Python code (auto_map)", "Remote-Modell erfordert eigenen Code (auto_map)"),
@@ -6628,9 +6733,9 @@ def scan_hf_remote(
                                     bedeutung="Erfordert trust_remote_code beim Laden.",
                                     aktion=L("Inspect Python files in the repo before downloading.", "Python-Dateien im Repo vor Download prüfen."),
                                 ))
-                    except ValueError:
-                        pass
-                res = _finalize_artifact_result(res, r_findings, {"remote_text": "vollständig"})
+                    except ValueError as exc:
+                        raise ValueError(L("Cannot read remote JSON", "Entfernte JSON-Datei nicht lesbar")) from exc
+                res = _finalize_artifact_result(res, r_findings, {"remote_text": "unvollständig" if len(data) < size else "vollständig"})
 
             res["pfad"] = url
             res["revision"] = revision
@@ -6876,6 +6981,7 @@ class TerminalUI:
         self.println(self.c(f"{num}/{total}  {title}", "1;36"))
 
     def _display_path(self, p: str) -> str:
+        p = escape_terminal(p, 0)
         home = os.path.expanduser("~")
         if home and home != "~" and (p == home or p.startswith(home + os.sep)):
             return "~" + p[len(home):]
@@ -7489,7 +7595,7 @@ def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[st
 
 def render_html_report(data: Dict[str, Any]) -> str:
     """Render a self-contained dark-mode + light-print HTML security report (strictly escaped)."""
-    e = lambda s: html_mod.escape(str(s), quote=True)
+    e = lambda s: html_mod.escape(escape_terminal(str(s), 0), quote=True)
     results = list(data.get("dateien", []))
     for layer in data.get("ollama_vorlagen", []):
         rules = layer.get("regeln", [])
@@ -8039,13 +8145,28 @@ class RawTerminal:
                 self._prev_winch = signal.getsignal(signal.SIGWINCH)
                 signal.signal(signal.SIGWINCH, self._on_winch)
 
+        self._handlers: Dict[int, Any] = {}
+        if os.name == "posix" and threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP):
+                self._handlers[sig] = signal.signal(sig, self._signal)
         self._active = True
         # Alt-screen + hide cursor + SGR 1006 mouse tracking + clear
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
         sys.stdout.flush()
         return self
 
+    def _signal(self, sig: int, frame: Any) -> None:
+        if sig == signal.SIGTSTP:
+            self.__exit__()
+            os.kill(os.getpid(), signal.SIGSTOP)
+            self.__enter__()
+            self.resized = True
+            return
+        raise SystemExit(128 + sig)
+
     def __exit__(self, *_: Any) -> None:
+        for sig, previous in getattr(self, "_handlers", {}).items():
+            signal.signal(sig, previous)
         if self._active:
             self._active = False
             try:
@@ -8151,13 +8272,19 @@ class RawTerminal:
         if not rlist:
             return None
 
-        raw = os.read(self._fd, 256)
+        try:
+            raw = os.read(self._fd, 256)
+        except OSError:
+            return ("EOF", None)
         if not raw:
-            return None
+            return ("EOF", None)
         self._enqueue_posix_bytes(raw)
         return self._ev_buf.popleft() if self._ev_buf else None
 
     def _map_single_char(self, ch: str) -> Tuple[str, Any]:
+        if ch == "\x1a" and os.name == "posix" and self._active:
+            self._signal(signal.SIGTSTP, None)
+            return ("RESIZE", self.size())
         if ch == "\x03":
             return ("KEY", "CTRL_C")
         if ch in ("\r", "\n"):
@@ -8360,6 +8487,7 @@ class GGUFCheckTUI:
         return _tui_style(text, code, self.use_color)
 
     def _disp_path(self, p: str) -> str:
+        p = escape_terminal(p, 0)
         home = os.path.expanduser("~")
         if home and home != "~" and (p == home or p.startswith(home + os.sep)):
             return "~" + p[len(home):]
@@ -8581,7 +8709,7 @@ class GGUFCheckTUI:
                         mode=eff_mode,
                         max_file_seconds=self.max_file_seconds,
                         max_zero_scale_mb=self.max_zero_scale_mb,
-                        progress_cb=_pcb,
+                        stop_event=stop_ev, progress_cb=_pcb,
                     )
                     with alock:
                         active_map.pop(i, None)
@@ -8987,8 +9115,7 @@ class GGUFCheckTUI:
             return
 
         if self.show_help:
-            if key in ("ESC", "?", "ENTER", "q", "SPACE"):
-                self.show_help = False
+            self.show_help = False
             return
 
         if self.screen == "results" and self.res_search_active:
@@ -9414,6 +9541,7 @@ class GGUFCheckTUI:
                 x_cursor += arrow_w
             txt = f" {tlbl} "
             if self.screen == tkey:
+                txt = txt if self.use_color else f"[{tlbl}]"
                 pill = self._c(txt, "97;44;1")
             elif tkey in ("results", "system", "export") and not (self.scan_done or self.results):
                 pill = self._c(txt, "90")
@@ -9596,7 +9724,7 @@ class GGUFCheckTUI:
         row3 = _tui_hstack(c_hf, c_st, gap=1)
 
         # Compact 1-line options & safety strip
-        y_opt = y_bot + h_bot
+        y_opt = y_bot + h_bot + int(len(row1) + len(row2) + len(row3) + 2 <= height)
         opt1 = f"[{'x' if self.opt_group_tensors else ' '}] " + L("Group Ollama (g)", "Ollama gruppieren (g)")
         opt2 = L(f"Workers: {self.workers} (-/+)", f"Worker: {self.workers} (-/+)")
         opt3 = f"[{'x' if self.opt_auto_export else ' '}] " + L("Auto-export (a)", "Auto-Export (a)")
@@ -9614,7 +9742,7 @@ class GGUFCheckTUI:
         out = row1 + row2 + row3
         if len(out) + 2 <= height:
             out.append(" " * cols)
-            y_opt += 1
+
         out.append(opt_line)
         return out
 
@@ -9624,7 +9752,7 @@ class GGUFCheckTUI:
             (0, "1 · ONLY SCAN", L("AI apps only", "Nur KI-Apps")),
             (1, "2 · STANDARD ★", L("Recommended", "Empfohlen")),
             (2, "3 · DEEP SCAN", L("Full device", "Alle Laufwerke")),
-            (3, L("4 · CUSTOM PATH", "4 · EIGENER PFAD"), truncate_middle(self.custom_path_input, 22)),
+            (3, L("4 · CUSTOM PATH", "4 · EIGENER PFAD"), truncate_middle(escape_terminal(self.custom_path_input, 0), 22)),
             (4, "5 · HUGGING FACE", self.hf_repo_input or "owner/repo"),
             (5, L("6 · SELF-TEST", "6 · SELBSTTEST"), L("15 offline checks", "15 Offline-Tests")),
         ]
@@ -9745,6 +9873,8 @@ class GGUFCheckTUI:
         for fkey, flbl in f_pills:
             txt = f" {flbl} "
             active_f = (self.res_filter == fkey)
+            if active_f and not self.use_color:
+                txt = f"[{flbl}]"
             col = "30;43;1" if (active_f and fkey == "alerts") else ("97;44;1" if active_f else "90")
             rib_parts.append(self._c(txt, col))
             w_p = cell_width(txt)
@@ -10096,6 +10226,9 @@ def run_tui_app(
                 term.present(frame)
                 dirty = False
             ev = term.read_event(timeout=0.08)
+            if ev and ev[0] == "EOF":
+                app.exit_code = 130
+                break
             if ev is not None:
                 app.drain_events()
                 app.handle_event(ev[0], ev[1])
@@ -10134,10 +10267,10 @@ def _detect_early_language(norm_argv: Sequence[str]) -> str:
             lang = "de"
         elif a == "--en":
             lang = "en"
-        elif a == "--lang" and i + 1 < len(norm_argv):
+        elif a in ("--lang", "--language") and i + 1 < len(norm_argv):
             lang = "de" if norm_argv[i + 1].lower().startswith("de") else "en"
             i += 1
-        elif a.startswith("--lang="):
+        elif a.startswith(("--lang=", "--language=")):
             lang = "de" if a.split("=", 1)[1].lower().startswith("de") else "en"
         i += 1
     return lang
@@ -10186,7 +10319,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tui", "-i", "--interactive", dest="tui", action="store_true", help=L("Launch full-screen interactive TUI (mouse, filter, inspector & export).", "Interaktive Vollbild-TUI (Maus, Filter, Inspektor & Export) starten."))
     ap.add_argument("--de", dest="lang_de", action="store_true", help=L("Switch all output and TUI to German (also accepts -de).", "Gesamte Ausgabe und TUI auf Deutsch umschalten (auch -de)."))
     ap.add_argument("--en", dest="lang_en", action="store_true", help=L("Use English output (default).", "Englische Ausgabe verwenden (Standard)."))
-    ap.add_argument("--lang", choices=("en", "de"), default=None, help=L("Output language: en (default) or de.", "Ausgabesprache: en (Standard) oder de."))
+    ap.add_argument("--lang", "--language", choices=("en", "de"), default=None, help=L("Output language: en (default) or de.", "Ausgabesprache: en (Standard) oder de."))
     ap.add_argument("--hf", action="append", default=[], help=L("Inspect a Hugging Face repo or URL remotely via HTTP Range (repeatable).", "Hugging-Face-Repo oder URL vor dem Download prüfen (wiederholbar)."))
     ap.add_argument("--token", help=L("Optional Hugging Face token (or set HF_TOKEN env var).", "Optionales Hugging-Face-Token (sonst Umgebungsvariable HF_TOKEN)."))
     ap.add_argument("--json", help=L("Write JSON report to file ('-' for stdout).", "Bericht zusätzlich als JSON speichern ('-' für Ausgabe auf stdout)."))
@@ -10225,6 +10358,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.quick and (args.deep or args.standard or args.mode in ("standard", "deep")):
         print(L("--quick requires only mode.", "--quick setzt den Only-Modus voraus."), file=sys.stderr)
+        return 2
+    if not math.isfinite(args.max_file_seconds) or args.max_file_seconds <= 0 or args.max_zero_scale_mb < 0:
+        print(L("Invalid limits", "Ungültige Grenzen") + " (--max-file-seconds > 0, --max-zero-scale-mb >= 0)", file=sys.stderr)
         return 2
     if args.workers < 1 or args.workers > 16:
         print(L("Error: --workers must be between 1 and 16.", "Fehler: --workers muss zwischen 1 und 16 liegen."), file=sys.stderr)
@@ -10280,7 +10416,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.self_test:
-            return run_self_test(ui)
+            code = run_self_test(ui)
+            if args.json:
+                payload = json.dumps({"self_test": {"passed": code == 0}, "exit_code": code}) + "\n"
+                if args.json == "-":
+                    sys.stdout.write(payload)
+                else:
+                    _atomic_write_text(args.json, payload, set())
+            return code
 
         mode: str = explicit_mode_flag or "standard"
 
@@ -10300,7 +10443,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif explicit_local:
             mode_label = L(f"PATH SCAN ({mode.upper()})" if explicit_mode_flag else "PATH SCAN", f"PFAD-SCAN ({mode.upper()})" if explicit_mode_flag else "PFAD-SCAN")
             target_kind = "gemischt" if args.hf else "pfade"
-            scope_desc = ", ".join(truncate_middle(p, 36) for p in explicit_paths[:3]) + (f" (+{len(explicit_paths) - 3})" if len(explicit_paths) > 3 else "")
+            scope_desc = ", ".join(truncate_middle(escape_terminal(p, 0), 36) for p in explicit_paths[:3]) + (f" (+{len(explicit_paths) - 3})" if len(explicit_paths) > 3 else "")
             effective_mode_json = explicit_mode_flag
         elif mode == "only":
             mode_label = "ONLY SCAN"
@@ -10350,7 +10493,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not ui.quiet:
                 if roots:
                     for rlbl, rpath in roots:
-                        ui.println(f"  {ui.c(L('Found', 'Gefunden'), '32')}     {rlbl:<26} {truncate_middle(rpath, 54)}")
+                        ui.println(f"  {ui.c(L('Found', 'Gefunden'), '32')}     {rlbl:<26} {truncate_middle(escape_terminal(rpath, 0), 54)}")
                 else:
                     ui.println(f"  {ui.c(L('Info', 'Hinweis'), '33')}      {L('No local AI model folders found.', 'Keine lokalen Modellordner gefunden.')}")
                 for note in excluded_notes[:5]:
@@ -10422,13 +10565,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         active_steps[idx] = (cand.shown_path, step_txt)
                     ev_q.put(("step", idx))
 
-                res = scan_candidate_file(
-                    cand,
-                    mode=mode,
-                    max_file_seconds=args.max_file_seconds,
-                    max_zero_scale_mb=args.max_zero_scale_mb,
-                    progress_cb=_pcb,
-                )
+                try:
+                    res = scan_candidate_file(
+                        cand,
+                        mode=mode,
+                        max_file_seconds=args.max_file_seconds,
+                        max_zero_scale_mb=args.max_zero_scale_mb,
+                        stop_event=stop_event, progress_cb=_pcb,
+                    )
+                except Exception as exc:
+                    res = {"datei": cand.shown_path, "pfad": cand.real_path, "format": cand.fmt_hint,
+                           "status": "FEHLER", "schweregrad": "FEHLER", "groesse": cand.size,
+                           "gelesene_bytes": 0, "regeln": [], "befunde": [], "abdeckung": {},
+                           "risiko_score": None, "hinweise": [escape_terminal(str(exc))]}
                 with active_lock:
                     active_steps.pop(idx, None)
                 ev_q.put(("done", (idx, res)))
@@ -10499,7 +10648,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif not args.hf and not ui.quiet:
             ui.println("  " + L("No matching model or configuration files found.", "Keine passenden Modell- oder Konfigurationsdateien gefunden."))
 
-        hf_token = resolve_hf_token(args.token)
+        hf_token = resolve_hf_token(args.token) if args.hf else None
         for repo in args.hf:
             if stop_event.is_set():
                 break
@@ -10637,4 +10786,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        try:
+            code = main()
+        finally:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        # Keep interpreter shutdown from flushing the closed pipe a second time.
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        code = 2
+    sys.exit(code)

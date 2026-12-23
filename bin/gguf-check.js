@@ -46,7 +46,7 @@ function findPython() {
   if (process.env.GGUF_CHECK_PYTHON) {
     candidates.push({ cmd: process.env.GGUF_CHECK_PYTHON, prefix: [] });
   }
-  if (process.platform === "win32") {
+  else if (process.platform === "win32") {
     candidates.push(
       { cmd: "py", prefix: ["-3"] },
       { cmd: "python", prefix: [] },
@@ -80,6 +80,10 @@ function findPython() {
 const py = findPython();
 if (!py) {
   const de = isGermanRequested(userArgs);
+  if (process.env.GGUF_CHECK_PYTHON) {
+    console.error(de ? "GGUF_CHECK_PYTHON ist kein nutzbares Python ab 3.8." : "GGUF_CHECK_PYTHON must point to a working Python 3.8+ interpreter.");
+    process.exit(127);
+  }
   const installHint =
     process.platform === "darwin"
       ? "  macOS:   brew install python3   (https://www.python.org/downloads/)"
@@ -120,15 +124,22 @@ const child = spawn(py.cmd, finalArgs, {
   windowsHide: false,
 });
 
+for (const name of ["SIGTERM", "SIGHUP"]) {
+  process.on(name, () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill(name);
+  });
+}
+
 child.on("error", (err) => {
   console.error(`Failed to launch Python (${py.cmd}): ${err.message}`);
-  process.exit(1);
+  process.exit(2);
 });
 
 child.on("exit", (code, signal) => {
   process.removeListener("SIGINT", noop);
   if (signal) {
-    process.exit(signal === "SIGINT" ? 130 : 1);
+    const number = require("node:os").constants.signals[signal];
+    process.exit(number ? 128 + number : 2);
   }
-  process.exit(typeof code === "number" ? code : 1);
+  process.exit(typeof code === "number" ? code : 2);
 });
