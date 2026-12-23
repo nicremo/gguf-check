@@ -117,7 +117,7 @@ class Review(OfflineCase):
     def test_defective_sibling(self) -> None:
         for ext, bad in (("pt", "code/test.py"), ("npz", "a.npy"), ("keras", "config.json"), ("zip", "a.pkl")):
             for reverse in (True, False):
-                entries = [(bad, b"{}", zipfile.ZIP_BZIP2), ("x.pkl", b"cos\nfixture\n.", zipfile.ZIP_STORED)]
+                entries = [(bad, b"{}", zipfile.ZIP_LZMA), ("x.pkl", b"cos\nfixture\n.", zipfile.ZIP_STORED)]
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as archive:
                     for name, data, method in entries[::(-1 if reverse else 1)]:

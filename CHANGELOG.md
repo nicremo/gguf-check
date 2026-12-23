@@ -34,7 +34,7 @@ Experimental release. The standalone scanner continues to use only the Python st
 - Linux startup checks follow unit aliases instead of reporting them as unreadable.
 - Report targets are checked before the scan starts. `--max-file-seconds` now also applies to deep scans.
 - Alerts lead the HTML summary and the interface message even when another file could not be checked.
-- Bounded archive reads, directory allocation and decompression. Batched GGUF string-array reads and skipped uncompressed numeric NumPy array bodies. Compressed entries are checked against actual expansion limits. ZIP compression other than stored or DEFLATE is unsupported for inspected members.
+- Bounded archive reads, directory allocation and decompression. Batched GGUF string-array reads and skipped uncompressed numeric NumPy array bodies. Compressed entries are checked against actual expansion limits. ZIP inspection supports stored, DEFLATE and BZIP2 members and checks the permitted prefix of large directories. Compressed TAR budgets include skipped entries.
 - Improved cancellation, terminal restoration, signal forwarding, closed-pipe handling, language selection, control-character filtering and launcher errors.
 - The findings screen now shows incomplete checks, sampling and system alerts. HTML counts include Ollama results. JSON escapes direction controls while preserving decoded paths.
 - Added offline regression tests and 80 synthetic cases. No sample files are shipped in the npm package.

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import bz2
 import hashlib
+import io
+import json
 import struct
+import tarfile
+import zipfile
 import zlib
 from unittest.mock import patch
 
@@ -123,3 +127,82 @@ class Streams(OfflineCase):
             self.assertEqual(self.scan("x.npy", data)["status"], "UNKLAR")
             self.assertEqual(self.scan("x.npz", zipped("a.npy", data))["status"], "UNKLAR")
         self.assertEqual(self.scan("x.npy", npy("<f8", bytes(8)))["schweregrad"], "OK")
+
+
+def tar_bytes(*files: tuple[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        for name, data in files:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class Archives(OfflineCase):
+    def test_partial_directory(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("a.pkl", REFERENCE)
+            archive.writestr("b.pkl", REFERENCE)
+        with patch.object(gc, "MAX_ARCHIVE_MEMBERS", 1):
+            for name, prefix in (("x.zip", b""), ("x.pt", b"prefix")):
+                row = self.scan(name, prefix + buf.getvalue())
+                self.assertEqual([x["id"] for x in row["regeln"]].count("PKL-001"), 1)
+                self.assertTrue(gc._partial(row["abdeckung"]))
+
+    def test_zip_bzip2(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_BZIP2) as archive:
+            archive.writestr("x.pkl", REFERENCE)
+        raw = buf.getvalue()
+        self.assertEqual(self.scan("x.zip", raw)["regeln"][0]["id"], "PKL-001")
+        for field in (16, 24):
+            damaged = bytearray(raw)
+            damaged[raw.index(b"PK\x01\x02") + field] ^= 1
+            self.assertEqual(self.scan("x.zip", damaged)["status"], "UNKLAR")
+
+    def test_named_templates(self) -> None:
+        mark = "{{ example.__class__ }}"
+        for obj in ({"default": mark}, [{"name": "default", "template": mark}]):
+            data = json.dumps(obj).encode()
+            name = "chat_template.json"
+            for filename, raw in ((name, data), ("x.tar", tar_bytes((name, data))), ("x.zip", zipped(name, data))):
+                row = self.scan(filename, raw)
+                self.assertIn("TPL-002", [r["id"] for r in row["regeln"]])
+        data = json.dumps({"chat_template": "{{ bos_token }}", "bos_token": mark}).encode()
+        row = self.scan("x.zip", zipped("tokenizer_config.json", data))
+        self.assertIn("TPL-002", [r["id"] for r in row["regeln"]])
+
+    def test_keras_loss(self) -> None:
+        for func, status in (("mean_squared_error", "OK"), ("get_file", "KRITISCH"), ("other", "KRITISCH")):
+            loss = dict(module="builtins", class_name="function", config=func, registered_name="function")
+            row = self.scan("x.keras", zipped("config.json", json.dumps({"loss": loss}).encode()))
+            self.assertEqual(row["schweregrad"], status)
+
+    def test_keras_object(self) -> None:
+        for payload in (b"null", b"[]"):
+            self.assertEqual(self.scan("x.keras", zipped("config.json", payload))["status"], "UNKLAR")
+
+    def test_legacy_tar(self) -> None:
+        data = tar_bytes(("storages", b"N."), ("tensors", b"N."), ("pickle", REFERENCE))
+        for name in ("x.pt", "x.bin", "x.tar", "x.tar.bz2"):
+            row = self.scan(name, bz2.compress(data) if name.endswith(".bz2") else data)
+            self.assertIn("PKL-001", [r["id"] for r in row["regeln"]], row)
+            self.assertFalse(gc._partial(row["abdeckung"]))
+        self.assertEqual(self.scan("x.pt", tar_bytes(("readme", b"txt")))["status"], "UNKLAR")
+
+    def test_tar_end(self) -> None:
+        data = bytearray(tar_bytes(("a.pkl", b"N."), ("b.pkl", REFERENCE)))
+        data[1024] ^= 1
+        for raw in (data, data[:1100]):
+            self.assertEqual(self.scan("x.tar", bytes(raw))["status"], "UNKLAR")
+            self.assertEqual(self.scan("x.tar.bz2", bz2.compress(raw))["status"], "UNKLAR")
+
+    def test_tar_skip_budget(self) -> None:
+        data = tar_bytes(("a", bytes(2048)), ("b.pkl", REFERENCE))
+        with patch.object(gc, "MAX_ARCHIVE_TOTAL_BYTES", 2048):
+            row = self.scan("x.tar.bz2", bz2.compress(data))
+            self.assertEqual(row["status"], "UNKLAR")
+            self.assertIn("Budget", str(row["abdeckung"]))
+            self.assertEqual(self.scan("x.tar", data)["regeln"][0]["id"], "PKL-001")

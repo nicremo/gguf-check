@@ -4493,10 +4493,50 @@ class _ArchiveView:
         return data
 
 
+class _TarStream:
+    """Bound decompressed TAR reads and forward seeks, including skipped members."""
+
+    def __init__(self, stream: Any, reader: SafeFileReader) -> None:
+        self.stream = stream
+        self.reader = reader
+        self.last = b""
+
+    def tell(self) -> int:
+        return self.stream.tell()
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        target = offset + (self.tell() if whence == 1 else 0)
+        if whence not in (0, 1) or not self.tell() <= target <= MAX_ARCHIVE_TOTAL_BYTES:
+            raise ScanLimitError("TAR seek limit")
+        while self.tell() < target:
+            if not self.read(min(target - self.tell(), 65536)):
+                raise tarfile.ReadError("Truncated TAR")
+        return target
+
+    def read(self, size: int) -> bytes:
+        if not 0 <= size <= MAX_ARCHIVE_TOTAL_BYTES - self.tell():
+            raise ScanLimitError("TAR expansion limit")
+        parts = []
+        while size:
+            self.reader._check_budget()
+            chunk = self.stream.read(min(size, 65536))
+            if not chunk:
+                break
+            parts.append(chunk)
+            size -= len(chunk)
+        data = b"".join(parts)
+        self.last = data[-512:]
+        return data
+
+
 def _open_zip(stream: Any) -> zipfile.ZipFile:
     """Bound the central directory before zipfile allocates one ZipInfo per entry."""
     class DirectoryView:
         reading_directory = True
+        truncated = False
 
         def __init__(self) -> None:
             self.seek = stream.seek
@@ -4514,15 +4554,51 @@ def _open_zip(stream: Any) -> zipfile.ZipFile:
                 while offset + 46 <= len(data) and data.startswith(b"PK\x01\x02", offset):
                     entries += 1
                     if entries > MAX_ARCHIVE_MEMBERS:
-                        raise ScanLimitError(L("Too many ZIP members", "Zu viele ZIP-Einträge"))
+                        if not offset:
+                            raise ScanLimitError("ZIP member limit")
+                        # Parse only the allowed records. Keep the original data offsets,
+                        # including any prefix before the first local header.
+                        start = stream.tell() - len(data)
+                        end = stream.read(56)
+                        if end.startswith(b"PK\x05\x06") and len(end) >= 22:
+                            directory = struct.unpack_from("<I", end, 16)[0]
+                        elif end.startswith(b"PK\x06\x06") and len(end) == 56:
+                            directory = struct.unpack_from("<Q", end, 48)[0]
+                        else:
+                            raise zipfile.BadZipFile("Missing ZIP directory end")
+                        if directory > start:
+                            raise zipfile.BadZipFile("Invalid ZIP directory offset")
+                        self.start = start
+                        self.prefix = start - directory
+                        count = entries - 1
+                        self.index = data[:offset] + struct.pack(
+                            "<4s4H2IH", b"PK\x05\x06", 0, 0, count, count, offset, 0, 0)
+                        self.truncated = True
+                        raise ScanLimitError("ZIP member limit")
                     offset += 46 + sum(struct.unpack_from("<HHH", data, offset + 28))
             return data
 
     view = DirectoryView()
-    archive = zipfile.ZipFile(view, "r")
+    try:
+        archive = zipfile.ZipFile(view, "r")
+    except ScanLimitError:
+        if not view.truncated:
+            raise
+        archive = zipfile.ZipFile(io.BytesIO(view.index), "r")
+        archive.fp = view
+        archive.start_dir = view.start
+        end_offset = view.start
+        for entry in sorted(archive.infolist(), key=lambda e: e.header_offset, reverse=True):
+            entry.header_offset += view.prefix
+            if hasattr(entry, "_end_offset"):
+                entry._end_offset = end_offset
+            end_offset = entry.header_offset
     # Member reads still use the original scanner budget, not the directory limit.
     view.reading_directory = False
     return archive
+
+
+_ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2)
 
 
 def _zip_member(zf: zipfile.ZipFile, entry: zipfile.ZipInfo, remaining: int,
@@ -4531,11 +4607,27 @@ def _zip_member(zf: zipfile.ZipFile, entry: zipfile.ZipInfo, remaining: int,
     cap = min(MAX_ARCHIVE_MEMBER_BYTES, remaining)
     if limit is not None:
         cap = min(cap, limit)
-    if entry.file_size > cap or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+    if entry.file_size > cap or entry.compress_type not in _ZIP_METHODS:
         raise zipfile.BadZipFile(L("Member exceeds limits or uses unsupported compression",
                                    "Eintrag zu groß oder Kompression nicht unterstützt"))
     # ZipExtFile otherwise silently clips output to the untrusted declared size.
     probe = copy.copy(entry)
+    if entry.compress_type == zipfile.ZIP_BZIP2:
+        # ZipExtFile does not cap BZIP2 expansion. Read its compressed bytes as
+        # stored data, then verify the CRC on the bounded decompressed result.
+        if entry.compress_size > MAX_ARCHIVE_MEMBER_BYTES:
+            raise ScanLimitError("ZIP compressed member limit")
+        probe.compress_type = zipfile.ZIP_STORED
+        probe.file_size = entry.compress_size
+        del probe.CRC
+        with zf.open(probe) as member:
+            raw = member.read(probe.file_size)
+        decoder = bz2.BZ2Decompressor()
+        data = decoder.decompress(raw, max_length=entry.file_size + 1)
+        if (len(raw) != entry.compress_size or not decoder.eof or decoder.unused_data or
+                len(data) != entry.file_size or zlib.crc32(data) != entry.CRC):
+            raise zipfile.BadZipFile("Invalid BZIP2 member")
+        return data
     probe.file_size += 1
     with zf.open(probe) as member:
         data = member.read(probe.file_size)
@@ -4607,6 +4699,11 @@ class _ArchiveScan:
             _walk_keras_config(obj, name, self.findings)
             if isinstance(obj, dict) and "chat_template" in obj:
                 _check_named_templates(obj["chat_template"], name, self.findings, self.coverage, name)
+            elif low.endswith("chat_template.json"):
+                _check_named_templates(obj, name, self.findings, self.coverage, name)
+            if low.endswith("tokenizer_config.json"):
+                # Token strings interpolated by the template may carry their own markers.
+                self.findings.extend(analyze_template_text(data.decode("utf-8"), name)[0])
             self.coverage[name] = "vollständig"
         elif low.endswith(_TEMPLATE_SUFFIXES) or "modelfile" in low:
             self.findings.extend(analyze_template_text(data.decode("utf-8", "replace"), name)[0])
@@ -4634,6 +4731,8 @@ class _ArchiveScan:
     def zip(self, zf: zipfile.ZipFile, parent: str = "", depth: int = 0, kind: str = "") -> None:
         checked = 0
         config = pickle_found = array_found = False
+        if getattr(zf.fp, "truncated", False):
+            self.coverage[parent + "zip_mitglieder"] = "unvollständig (Mitglieder-Limit)"
         for entry in zf.infolist():
             if self.entries <= 0:
                 self.coverage[parent + "zip_mitglieder"] = "unvollständig (Mitglieder-Limit)"
@@ -4663,7 +4762,7 @@ class _ArchiveScan:
                         with zf.open(entry) as stream:
                             data = stream.read(size)
                     else:
-                        if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        if entry.compress_type not in _ZIP_METHODS:
                             raise NotImplementedError("ZIP compression")
                         self._reserve(entry.file_size, limit)
                         try:
@@ -4671,6 +4770,8 @@ class _ArchiveScan:
                         except _MEMBER_ERRORS:
                             self.remaining = max(0, self.remaining - 1)
                             raise
+                    if kind == "keras" and low == "config.json" and not data.lstrip().startswith(b"{"):
+                        raise ValueError("Keras config must be an object")
                     self._inspect(name, data, depth)
                 config |= low == "config.json"
                 pickle_found |= low.endswith(_PICKLE_SUFFIXES)
@@ -4687,6 +4788,7 @@ class _ArchiveScan:
         self.coverage[parent + "zip_mitglieder"] = f"vollständig ({checked} relevante Mitglieder)"
 
     def tar(self, archive: tarfile.TarFile, torch: bool = False) -> None:
+        pickle_found = False
         for entry in archive:
             if self.entries <= 0:
                 self.coverage["tar_mitglieder"] = "unvollständig (Mitglieder-Limit)"
@@ -4694,7 +4796,9 @@ class _ArchiveScan:
             self.entries -= 1
             limit = self._kind(entry.name)
             # torch.load unpickles these members of its pre-1.0 TAR format.
-            legacy = torch and entry.name.rsplit("/", 1)[-1] in ("pickle", "storages", "tensors", "sys_info")
+            leaf = entry.name.rsplit("/", 1)[-1]
+            legacy = leaf == "pickle" or ((torch or "/" not in entry.name) and leaf in ("storages", "tensors", "sys_info"))
+            pickle_found |= leaf == "pickle" or leaf.lower().endswith(_PICKLE_SUFFIXES)
             if legacy:
                 limit = MAX_ARCHIVE_MEMBER_BYTES
             if limit is None:
@@ -4718,6 +4822,18 @@ class _ArchiveScan:
                     self._inspect(entry.name, data, 0)
             except _MEMBER_ERRORS:
                 self.coverage[entry.name] = "unvollständig"
+        else:
+            # tarfile silently ends iteration after an invalid subsequent header.
+            stream = archive.fileobj
+            if isinstance(stream, _TarStream):
+                block = stream.last
+            else:
+                stream.seek(archive.offset)
+                block = stream.read(512)
+            if any(block):
+                self.coverage["tar_mitglieder"] = "unvollständig (TAR)"
+        if torch and not pickle_found:
+            self.coverage["pickle"] = "unvollständig"
         self.coverage["tar_mitglieder"] = "vollständig"
 
 
@@ -5383,7 +5499,12 @@ def _walk_keras_config(obj: Any, path: str, findings: List[RuleFinding], depth: 
                 aktion=L("Never load without safe_mode=True and inspect config.json first.", "Modell nicht ohne safe_mode=True laden und config.json manuell prüfen."),
             ))
 
-        if isinstance(mod, str):
+        # Older Keras serializers use builtins.function for standard losses.
+        builtin_loss = (mod == "builtins" and cls == "function" and reg in (None, "function") and
+                        cfg in ("mean_squared_error", "mean_absolute_error", "mean_absolute_percentage_error",
+                                "mean_squared_logarithmic_error", "binary_crossentropy", "categorical_crossentropy",
+                                "sparse_categorical_crossentropy", "mse", "mae"))
+        if isinstance(mod, str) and not builtin_loss:
             root_m = mod.split(".", 1)[0]
             if root_m in _PICKLE_CRITICAL_MODULES or root_m in _PICKLE_HIGH_MODULES or mod == "builtins":
                 findings.append(RuleFinding(
@@ -5399,7 +5520,7 @@ def _walk_keras_config(obj: Any, path: str, findings: List[RuleFinding], depth: 
                     aktion=L("Do NOT load this Keras file and isolate it immediately.", "Keras-Datei NICHT laden und sofort isolieren."),
                 ))
 
-        if isinstance(reg, str) and reg and not reg.startswith(("keras>", "keras.")):
+        if not builtin_loss and isinstance(reg, str) and reg and not reg.startswith(("keras>", "keras.")):
             findings.append(RuleFinding(
                 id="REPO-001",
                 titel=L("Custom registered Keras object", "Benutzerdefiniertes registriertes Keras-Objekt"),
@@ -5735,7 +5856,11 @@ def scan_hf_config_or_template(
         except ValueError as exc:
             unclear_reason = L(f"Invalid JSON: {exc}", f"Ungültiges JSON: {exc}")
             obj, dups = None, []
-        if dups or not isinstance(obj, dict):
+        if base == "chat_template.json" and not (isinstance(obj, dict) and "chat_template" in obj):
+            _check_named_templates(obj, base, findings, coverage, "chat_vorlagen")
+        elif not isinstance(obj, dict):
+            coverage["config_json"] = "unvollständig"
+        if dups:
             coverage["config_json"] = "unvollständig"
         if dups:
             findings.append(RuleFinding(
@@ -5856,9 +5981,7 @@ def scan_archive_safe(
         try:
             with _open_zip(_ArchiveView(reader)) as zf:
                 infos = zf.infolist()
-                if len(infos) > MAX_ARCHIVE_MEMBERS:
-                    coverage["zip"] = "unvollständig (Mitglieder-Limit)"
-                names = [zi.filename.lower() for zi in infos[:MAX_ARCHIVE_MEMBERS]]
+                names = [zi.filename.lower() for zi in infos]
                 # Delegate PyTorch ZIP / Keras ZIP directly to specialized scanners!
                 if any(n.endswith("/data.pkl") or n == "data.pkl" for n in names):
                     reader.seek(0)
@@ -5875,9 +5998,24 @@ def scan_archive_safe(
         res["format"] = "TAR-Archiv"
         try:
             reader.seek(0)
-            with tarfile.open(fileobj=_ArchiveView(reader), mode="r:*") as tf:
-                _ArchiveScan(coverage, findings).tar(tf)
-        except (tarfile.TarError, OSError) as exc:
+            raw = _ArchiveView(reader)
+            compressed: Any = None
+            if head.startswith(b"\x1f\x8b"):
+                compressed = gzip.GzipFile(fileobj=raw)
+            elif head.startswith(b"BZh"):
+                compressed = bz2.BZ2File(raw)
+            elif head.startswith(b"\xfd7zXZ\x00"):
+                compressed = lzma.LZMAFile(raw)
+            try:
+                stream = _TarStream(compressed, reader) if compressed else raw
+                with tarfile.open(fileobj=stream, mode="r:") as tf:
+                    _ArchiveScan(coverage, findings).tar(tf)
+            finally:
+                if compressed:
+                    compressed.close()
+        except ScanLimitError:
+            coverage["tar"] = "unvollständig (Budget)"
+        except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
             coverage["tar"] = "fehlerhaft"
             return _finalize_artifact_result(res, findings, coverage, unclear_reason=L(f"Unreadable TAR archive: {exc}", f"TAR nicht lesbar: {exc}"))
 
@@ -5924,6 +6062,8 @@ def sniff_format_from_bytes(head: bytes, filename: str, file_size: int) -> Optio
     if len(head) >= 3 and head[0] == 0x80 and head[1] in (2, 3, 4, 5):
         if low.endswith((".pkl", ".pickle", ".pt", ".pth", ".ckpt", ".bin", ".joblib")) or b"torch" in head or b"OrderedDict" in head or b"os\n" in head or b"posix\n" in head or b"subprocess" in head:
             return "pickle"
+    if low.endswith(".bin") and _is_tar(head):
+        return "pickle"
     if low.endswith((".tflite", ".mlmodel", ".7z")):
         return "unsupported"
     if low.endswith(".onnx") and len(head) >= 8 and head[0] == 0x08:
