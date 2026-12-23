@@ -1967,14 +1967,15 @@ def analyze_template_text(
         strong_labels.append(L("Access to Python internals", "Zugriff auf interne Python-Funktionen"))
 
     # 4. Critical & strong command/directive rules (deduplicated by title)
+    # Keep original word boundaries as well as joined shell lines.
     matched_titles: Set[str] = set()
     for rule_id, title_p, rx, score, meaning_p in _TPL_CRITICAL_PATTERNS:
         title = L(*title_p)
         meaning = L(*meaning_p)
-        m = rx.search(norm_text)
+        m = rx.search(norm_text) or (rx.search(work) if work != norm_text else None)
         if m and title not in matched_titles:
             matched_titles.add(title)
-            snippet = norm_text[max(0, m.start() - 25):min(len(norm_text), m.end() + 65)]
+            snippet = m.string[max(0, m.start() - 25):m.end() + 65]
             findings.append(RuleFinding(
                 id=rule_id,
                 titel=title,
@@ -1993,12 +1994,12 @@ def analyze_template_text(
     for rule_id, title_p, rx, score, meaning_p in _TPL_STRONG_PATTERNS:
         title = L(*title_p)
         meaning = L(*meaning_p)
-        m = rx.search(norm_text)
+        m = rx.search(norm_text) or (rx.search(work) if work != norm_text else None)
         if m and title not in matched_titles:
             if known_benign and rule_id == "TPL-003" and not matched_titles:
                 continue
             matched_titles.add(title)
-            snippet = norm_text[max(0, m.start() - 25):min(len(norm_text), m.end() + 65)]
+            snippet = m.string[max(0, m.start() - 25):m.end() + 65]
             findings.append(RuleFinding(
                 id=rule_id,
                 titel=title,
@@ -4247,6 +4248,13 @@ def scan_pickle_or_pytorch(
         try:
             with _open_zip(_ArchiveView(reader)) as zf:
                 infos = zf.infolist()
+                start = min((entry.header_offset for entry in infos), default=0)
+                if start > 0:
+                    findings.append(_risk("FMT-001", "zip", L("Data before ZIP entries", "Daten vor den ZIP-Einträgen"), fmt_bytes(start)))
+                    prefix = reader.read_at(0, min(start, MAX_PICKLE_BYTES))
+                    pf, status, _ = analyze_pickle_bytes(prefix, "zip:prefix")
+                    findings.extend(pf)
+                    coverage["pickle:prefix"] = status if start == len(prefix) else "unvollständig (Budget)"
                 if len(infos) > MAX_ARCHIVE_MEMBERS:
                     coverage["zip_mitglieder"] = "unvollständig (Mitglieder-Limit)"
                     infos = infos[:MAX_ARCHIVE_MEMBERS]
@@ -4927,8 +4935,20 @@ def scan_keras_zip(
                     coverage[zname] = "vollständig"
                     if zname == "config.json":
                         config_found = True
-                elif zname.endswith(".h5"):
-                    coverage[zname] = "eingeschränkt (HDF5-Gewichte)"
+                elif zname.lower().endswith((".h5", ".hdf5")):
+                    remaining = MAX_ARCHIVE_TOTAL_BYTES - expanded
+                    if zi.compress_type == zipfile.ZIP_STORED and zi.compress_size == zi.file_size:
+                        size = min(4 << 20, zi.file_size)
+                        if size > remaining:
+                            coverage[zname] = "unvollständig (Budget)"
+                            continue
+                        with zf.open(zi) as member:
+                            sample = member.read(size)
+                    else:
+                        sample = _zip_member(zf, zi, remaining)
+                    expanded += len(sample)
+                    coverage[zname] = "Stichprobe" if sample.startswith(b"\x89HDF\r\n\x1a\n") else "fehlerhaft"
+                    _check_hdf_sample(sample[:4 << 20], sample[-(1 << 20):], findings)
             if not config_found:
                 unclear_reason = L("No config.json found in .keras archive", "Keine config.json im .keras-Archiv gefunden")
     except (zipfile.BadZipFile, ValueError, EOFError, zlib.error) as exc:
@@ -4997,29 +5017,43 @@ def scan_hdf5(
                     bedeutung=L("The area before the HDF5 header can hide programs or scripts.", "Ein HDF5-Userblock vor dem eigentlichen Container kann fremde Programme oder Skripte verstecken."),
                     aktion=L("Inspect this file before opening.", "Datei prüfen und nicht ungeprüft öffnen."),
                 ))
-        # Bounded heuristic scan of first 2 MB for serialized Keras Lambda markers (honest partial coverage)
         sample = reader.read_at(found_off, min(reader.size - found_off, 4 << 20))
-        tail = reader.read_at(max(found_off, reader.size - (512 << 10)), 512 << 10)
-        if any(verify_pe_header(tail, match.start()) for match in re.finditer(b"MZ", tail)):
-            findings.append(_risk("BIN-001", "hdf5", L("Windows program in HDF5 data", "Windows-Programm in HDF5-Daten"), "PE"))
-        if re.search(rb'"class_name"\s*:\s*"(?:Lambda|TFSMLayer)"|"__lambda__"', sample) or re.search(rb'"class_name"\s*:\s*"Lambda"', tail):
-            findings.append(RuleFinding(
-                id="KER-001",
-                titel=L("Possible Keras Lambda layer in HDF5 file", "Hinweis auf Keras Lambda-Layer in HDF5-Datei"),
-                kategorie="keras",
-                schweregrad="AUFFÄLLIG",
-                score=72,
-                konfidenz="mittel",
-                region="hdf5_sample",
-                beleg=L("Lambda keyword found in HDF5 config region", "Lambda-Schlüsselwort im HDF5-Konfigurationsausschnitt gefunden"),
-                bedeutung=L("HDF5 Keras models with Lambda layers can run arbitrary code on load.", "HDF5-Keras-Modelle mit Lambda-Layern können beim Laden beliebigen Code ausführen."),
-                aktion=L("Load only with safe_mode=True or convert to Safetensors.", "Mit safe_mode=True prüfen oder in Safetensors konvertieren."),
-            ))
+        tail = reader.read_at(max(found_off, reader.size - (1 << 20)), 1 << 20)
+        _check_hdf_sample(sample, tail, findings)
         coverage["hdf5_model_config"] = "Stichprobe"
-        res["hinweise"].append(L("HDF5 container checked; deep internal B-tree parsing limited without h5py", "HDF5-Container geprüft; tiefes Parsen interner model_config-Attribute ohne h5py eingeschränkt"))
+        res["hinweise"].append(L("HDF5 markers sampled without parsing internal trees.", "HDF5-Marker in Stichproben geprüft, interne Baumstruktur nicht analysiert."))
 
     res["gelesene_bytes"] = reader.bytes_read
     return _finalize_artifact_result(res, findings, coverage, unclear_reason=unclear_reason)
+
+
+def _program_marker(data: bytes) -> Optional[str]:
+    for match in re.finditer(rb"MZ|\x7fELF|[\xce\xcf]\xfa\xed\xfe|\xfe\xed\xfa[\xce\xcf]|\xca\xfe\xba[\xbe\xbf]", data):
+        pos = match.start()
+        program = verify_pe_header(data, pos) or verify_elf_header(data, pos) or verify_macho_header(data, pos)
+        if program:
+            return program
+    return None
+
+
+def _check_hdf_sample(sample: bytes, tail: bytes, findings: List[RuleFinding]) -> None:
+    program = _program_marker(tail) or _program_marker(sample)
+    if program:
+        findings.append(_risk("BIN-001", "hdf5", L("Program in HDF5 data", "Programm in HDF5-Daten"), program))
+    marker = rb'"class_name"\s*:\s*"(?:Lambda|TFSMLayer)"|"__lambda__"'
+    if re.search(marker, sample) or re.search(marker, tail):
+        findings.append(RuleFinding(
+            id="KER-001",
+            titel=L("Sensitive Keras layer in HDF5 file", "Auffällige Keras-Schicht in HDF5-Datei"),
+            kategorie="keras",
+            schweregrad="AUFFÄLLIG",
+            score=72,
+            konfidenz="mittel",
+            region="hdf5_sample",
+            beleg=L("Keras layer marker in HDF5 sample", "Keras-Marker in HDF5-Stichprobe"),
+            bedeutung=L("These layers may load code or files.", "Diese Schichten können Code oder Dateien laden."),
+            aktion=L("Load only with safe_mode=True or convert to Safetensors.", "Mit safe_mode=True prüfen oder in Safetensors konvertieren."),
+        ))
 
 
 # --- Hugging Face / MLX Configs, Templates, Shard Indexes & Ollama Modelfiles ---
