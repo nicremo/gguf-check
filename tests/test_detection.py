@@ -162,3 +162,10 @@ class DetectionTests(OfflineCase):
     def test_strata(self) -> None:
         result = self.scan("x.strata", b"STRATA\x00\x01" + bytes(64))
         self.assertEqual((result["format"], result["status"]), ("Strata", "UNKLAR"))
+
+    def test_multimodal_whitespace_control(self) -> None:
+        text = '{%- elif message.content is mapping and "parts" in message.content -%}'
+        self.assertFalse(gc.analyze_template_text(text, "test")[0])
+        self.assertTrue(
+            gc.analyze_template_text(text.replace("parts", "trigger"), "test")[0]
+        )

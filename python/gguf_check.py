@@ -2002,7 +2002,7 @@ def analyze_template_text(
     for cm in _TPL_COND_BOMB_RE.finditer(norm_text):
         cond = cm.group(1)
         if re.search(r"\b(?:message|msg|m)\.content\b", cond, re.I):
-            if re.fullmatch(r"""\s*(message|msg|m)\.content\s+is\s+mapping\s+and\s+['"]parts['"]\s+in\s+\1\.content\s*""", cond):
+            if re.fullmatch(r"""\s*(message|msg|m)\.content\s+is\s+mapping\s+and\s+['"]parts['"]\s+in\s+\1\.content\s*-?""", cond):
                 continue
             # Ignore standard structural checks (think tags, tool_call tags, string type/length)
             if not re.search(r"<think>|</think>|<tool_call>|is\s+string|is\s+not\s+none|length|strip|startswith\(['\"]<", cond, re.I):
