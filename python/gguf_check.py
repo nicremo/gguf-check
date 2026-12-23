@@ -25,6 +25,7 @@ import binascii
 import bz2
 import collections
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import ctypes
 from dataclasses import dataclass, field
 import errno
@@ -2766,7 +2767,12 @@ def _finalize_artifact_result(
     has_susp = any(f.schweregrad == "AUFFÄLLIG" for f in ordered) or max_score >= 40
     has_hint = any(f.schweregrad == "HINWEIS" for f in ordered) or max_score > 0
 
-    if not unclear_reason and any(v.startswith(("unvollständig", "eingeschränkt", "verschlüsselt", "fehlerhaft")) for v in coverage.values()):
+    partial = any(v.startswith(("unvollständig", "eingeschränkt", "verschlüsselt", "fehlerhaft")) for v in coverage.values())
+    if partial:
+        for key in ("zip_mitglieder", "tar_mitglieder"):
+            if coverage.get(key, "").startswith("vollständig"):
+                coverage[key] = "unvollständig"
+    if not unclear_reason and partial:
         unclear_reason = L("Part of this file could not be checked. See coverage.", "Teile der Datei konnten nicht geprüft werden. Details stehen unter Abdeckung.")
     if has_crit:
         sev = "KRITISCH"
@@ -4169,6 +4175,25 @@ def _open_zip(stream: Any) -> zipfile.ZipFile:
     return archive
 
 
+def _zip_member(zf: zipfile.ZipFile, entry: zipfile.ZipInfo, remaining: int,
+                limit: Optional[int] = None) -> bytes:
+    """Check actual expansion within both budgets, including an overrun probe."""
+    cap = min(MAX_ARCHIVE_MEMBER_BYTES, remaining)
+    if limit is not None:
+        cap = min(cap, limit)
+    if entry.file_size > cap or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise zipfile.BadZipFile(L("Member exceeds limits or uses unsupported compression",
+                                   "Eintrag zu groß oder Kompression nicht unterstützt"))
+    # ZipExtFile otherwise silently clips output to the untrusted declared size.
+    probe = copy.copy(entry)
+    probe.file_size += 1
+    with zf.open(probe) as member:
+        data = member.read(probe.file_size)
+    if len(data) != entry.file_size:
+        raise zipfile.BadZipFile(L("Member size mismatch", "Größe des Archiveintrags stimmt nicht"))
+    return data
+
+
 def scan_pickle_or_pytorch(
     reader: SafeFileReader,
     label: str,
@@ -4234,21 +4259,27 @@ def scan_pickle_or_pytorch(
                         if zi.file_size > MAX_ARCHIVE_MEMBER_BYTES or (decompressed + zi.file_size) > MAX_ARCHIVE_TOTAL_BYTES:
                             coverage[f"pickle:{zname}"] = "unvollständig (Größenlimit)"
                             continue
-                        with zf.open(zi, "r") as mf:
-                            pdata = mf.read(MAX_ARCHIVE_MEMBER_BYTES + 1)
+                        pdata = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - decompressed)
                         decompressed += len(pdata)
                         pf, pcov, _ = analyze_pickle_bytes(pdata, region=f"zip:{zname}")
                         findings.extend(pf)
                         coverage[f"pickle:{zname}"] = pcov
                     elif lower_z.endswith(".npy"):
-                        with zf.open(zi, "r") as mf:
-                            nf, ncov, used = _read_npy(mf, zi.file_size, f"zip:{zname}", MAX_ARCHIVE_TOTAL_BYTES - decompressed)
+                        remaining = MAX_ARCHIVE_TOTAL_BYTES - decompressed
+                        if zi.compress_type == zipfile.ZIP_STORED and zi.compress_size == zi.file_size:
+                            with zf.open(zi) as mf:
+                                nf, ncov, used = _read_npy(mf, zi.file_size, f"zip:{zname}", remaining)
+                        else:
+                            # Compressed arrays cannot be length-checked from the header alone.
+                            data = _zip_member(zf, zi, remaining)
+                            used = len(data)
+                            nf, ncov, _ = _read_npy(io.BytesIO(data), used, f"zip:{zname}", remaining)
                         decompressed += used
                         findings.extend(nf)
                         coverage[f"npy:{zname}"] = ncov
                     elif "/code/" in lower_z and lower_z.endswith(".py"):
                         if zi.file_size <= (512 << 10) and decompressed + zi.file_size <= MAX_ARCHIVE_TOTAL_BYTES:
-                            script = zf.read(zi)
+                            script = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - decompressed, 512 << 10)
                             decompressed += len(script)
                             if _PY_DANGEROUS_RE.search(script.decode("utf-8", "replace")):
                                 findings.append(_risk("REPO-002", zname, L("System access in bundled code", "Systemzugriff im mitgelieferten Code"), zname))
@@ -4268,7 +4299,7 @@ def scan_pickle_or_pytorch(
                         ))
                 if pkl_found == 0 and res["format"] == "PyTorch-ZIP":
                     coverage["pickle"] = "keine .pkl-Mitglieder gefunden"
-        except zipfile.BadZipFile as exc:
+        except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
             unclear_reason = L(f"Corrupt ZIP archive: {exc}", f"Beschädigtes ZIP-Archiv: {exc}")
             coverage["zip"] = "fehlerhaft"
     # 2. NumPy .npy (check for object dtype embedding pickle!)
@@ -4322,6 +4353,8 @@ def scan_pickle_or_pytorch(
 def _read_npy(stream: Any, size: int, region: str, budget: int) -> Tuple[List[RuleFinding], str, int]:
     """Read the header only for numeric arrays. Inspect object data statically."""
     cap = min(size, budget, MAX_ARCHIVE_MEMBER_BYTES)
+    if cap <= 0:
+        return [], "unvollständig (Budget)", 0
     prefix = stream.read(min(cap, 12))
     if len(prefix) < 12 or not prefix.startswith(b"\x93NUMPY") or prefix[6] not in (1, 2, 3):
         return [], "unvollständig (NPY)", len(prefix)
@@ -4851,11 +4884,6 @@ def scan_keras_zip(
                 if zi.flag_bits & 1:
                     coverage[zi.filename] = "verschlüsselt"
                     continue
-                if zi.filename.endswith((".pkl", ".json", ".pickle", ".dill")):
-                    expanded += zi.file_size
-                    if expanded > MAX_ARCHIVE_TOTAL_BYTES:
-                        coverage[zi.filename] = "unvollständig (Budget)"
-                        continue
                 zname = zi.filename
                 if ".." in zname.replace("\\", "/").split("/") or zname.startswith(("/", "\\")):
                     findings.append(RuleFinding(
@@ -4868,15 +4896,13 @@ def scan_keras_zip(
                     if zi.file_size > MAX_ARCHIVE_MEMBER_BYTES:
                         coverage[zname] = "unvollständig (Budget)"
                         continue
-                    payload = zf.read(zi)
+                    payload = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - expanded)
+                    expanded += len(payload)
                     nested, coverage[zname], _ = analyze_pickle_bytes(payload, zname)
                     findings.extend(nested)
-                if zname in ("config.json", "metadata.json") and zi.file_size <= MAX_JSON_CONFIG_BYTES:
-                    with zf.open(zi, "r") as mf:
-                        raw = mf.read(MAX_JSON_CONFIG_BYTES + 1)
-                    if len(raw) > MAX_JSON_CONFIG_BYTES:
-                        coverage[zname] = "unvollständig (Budget)"
-                        continue
+                if zname in ("config.json", "metadata.json"):
+                    raw = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - expanded, MAX_JSON_CONFIG_BYTES)
+                    expanded += len(raw)
                     cfg_obj, _ = _json_loads_check_dups(raw.decode("utf-8", errors="replace"))
                     _walk_keras_config(cfg_obj, zname, findings)
                     coverage[zname] = "vollständig"
@@ -4886,7 +4912,7 @@ def scan_keras_zip(
                     coverage[zname] = "eingeschränkt (HDF5-Gewichte)"
             if not config_found:
                 unclear_reason = L("No config.json found in .keras archive", "Keine config.json im .keras-Archiv gefunden")
-    except (zipfile.BadZipFile, ValueError) as exc:
+    except (zipfile.BadZipFile, ValueError, EOFError, zlib.error) as exc:
         unclear_reason = L(f"Invalid Keras archive: {exc}", f"Ungültiges Keras-Archiv: {exc}")
         coverage["keras_zip"] = "fehlerhaft"
 
@@ -5268,8 +5294,7 @@ def scan_archive_safe(
                         continue
                     if ln.endswith((".pt", ".pkl", ".pickle", ".jinja")) or os.path.basename(ln) in ("tokenizer_config.json", "chat_template.json", "modelfile"):
                         if zi.file_size <= MAX_ARCHIVE_MEMBER_BYTES and (decompressed + zi.file_size) <= MAX_ARCHIVE_TOTAL_BYTES:
-                            with zf.open(zi, "r") as mf:
-                                mdata = mf.read(MAX_ARCHIVE_MEMBER_BYTES)
+                            mdata = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - decompressed)
                             decompressed += len(mdata)
                             inspected_members += 1
                             if ln.endswith(".pt") and mdata.startswith(b"PK"):
@@ -5280,9 +5305,9 @@ def scan_archive_safe(
                                         if member.file_size > MAX_ARCHIVE_MEMBER_BYTES or decompressed + member.file_size > MAX_ARCHIVE_TOTAL_BYTES or member.flag_bits & 1:
                                             coverage[zn] = "unvollständig (Budget)"
                                             continue
-                                        inner = nested.read(member)
+                                        inner = _zip_member(nested, member, MAX_ARCHIVE_TOTAL_BYTES - decompressed)
                                         decompressed += len(inner)
-                                        pf, coverage[zn], _ = analyze_pickle_bytes(inner, region=zn)
+                                        pf, coverage[f"{zn}:{member.filename}"], _ = analyze_pickle_bytes(inner, region=zn)
                                         findings.extend(pf)
                             elif ln.endswith((".pt", ".pkl", ".pickle")):
                                 pf, coverage[zn], _ = analyze_pickle_bytes(mdata, region=f"zip:{zn}")
@@ -5293,7 +5318,7 @@ def scan_archive_safe(
                         else:
                             coverage[zn] = "unvollständig (Budget)"
                 coverage["zip_mitglieder"] = f"vollständig ({inspected_members} relevante Mitglieder)"
-        except zipfile.BadZipFile as exc:
+        except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
             coverage["zip"] = "fehlerhaft"
             return _finalize_artifact_result(res, findings, coverage, unclear_reason=L(f"Corrupt ZIP archive: {exc}", f"Beschädigtes ZIP: {exc}"))
     else:
@@ -5324,7 +5349,9 @@ def scan_archive_safe(
                         if member.size <= MAX_ARCHIVE_MEMBER_BYTES and (decompressed + member.size) <= MAX_ARCHIVE_TOTAL_BYTES:
                             ef = tf.extractfile(member)
                             if ef is not None:
-                                mdata = ef.read(MAX_ARCHIVE_MEMBER_BYTES)
+                                mdata = ef.read(member.size + 1)
+                                if len(mdata) != member.size:
+                                    raise tarfile.ReadError(L("Member size mismatch", "Eintragsgröße stimmt nicht"))
                                 decompressed += len(mdata)
                                 if ln.endswith((".pkl", ".pickle")):
                                     pf, coverage[mn], _ = analyze_pickle_bytes(mdata, region=f"tar:{mn}")
