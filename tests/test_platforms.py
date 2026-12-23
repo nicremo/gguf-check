@@ -225,6 +225,27 @@ class Targets(OfflineCase):
         self.assertEqual((app.exit_code, app.scan_roots), (2, []))
 
 
+    def test_template_discovery_modes(self) -> None:
+        self.write("Modelfile.dev", b"SYSTEM hello")
+        self.write("chat.j2", b"{{ messages }}")
+        for mode in ("only", "standard", "deep"):
+            with self.subTest(mode=mode):
+                found, _ = gc.discover_candidates([("test", str(self.root))], mode=mode, explicit_mode=True)
+                self.assertEqual({Path(c.shown_path).name for c in found}, {"Modelfile.dev", "chat.j2"})
+
+    def test_unrelated_build_files(self) -> None:
+        self.write("app.dill", b"\x90\xab\xcd\xef" + bytes(64))
+        self.write("setup.7z", b"7z\xbc\xaf\x27\x1c" + bytes(64))
+        self.write("model.dill", pickle.dumps([1], 2) + b"\0" * 32)
+
+        def names(explicit: bool) -> list[str]:
+            found, _ = gc.discover_candidates([("test", str(self.root))], mode="standard", explicit_mode=explicit)
+            return sorted(Path(c.shown_path).name for c in found)
+
+        self.assertEqual(names(False), ["model.dill"])
+        self.assertEqual(names(True), ["model.dill", "setup.7z"])
+
+
 class HostSystem(OfflineCase):
     def test_windows_volumes(self) -> None:
         kernel = Mock()

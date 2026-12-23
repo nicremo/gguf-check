@@ -34,6 +34,8 @@ Experimental release. The standalone scanner continues to use only the Python st
 ### Reliability
 
 - On Windows, reports can be updated in place, absolute Hugging Face cache links are followed and `--json -` always writes UTF-8. Registry entries that cannot be read are reported.
+- The mouse now works in Windows consoles.
+- Automatic scans skip Dart `.dill` build files and unrelated 7z archives.
 - Linux startup checks follow unit aliases instead of reporting them as unreadable.
 - Report targets are checked before the scan starts. `--max-file-seconds` now also applies to deep scans.
 - Alerts lead the HTML summary and the interface message even when another file could not be checked.

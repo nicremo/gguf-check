@@ -3284,7 +3284,7 @@ def scan_gguf(
                 offset=hdr.header_end,
                 laenge=gap_len,
                 beleg=(
-                    f"{fmt_bytes(pad_rep.nonzero_bytes)} Nichtnullbytes; "
+                    f"{fmt_bytes(pad_rep.nonzero_bytes)} {L('not zero', 'ungleich null')}; "
                     + ("; ".join(pad_rep.verified_execs + pad_rep.yara_hits) or pad_rep.first_desc or L("unexpected non-zero bytes", "unerwartete Bytes"))
                 ),
                 bedeutung=L("Only zero bytes are allowed between the GGUF header and tensor weights.", "Zwischen GGUF-Kopf und Gewichten dürfen ausschließlich Nullbytes stehen."),
@@ -6846,16 +6846,15 @@ def discover_candidates(
 
         # Decide whether to probe/admit this file
         want_probe = False
-        fmt_hint = "auto"
+        named_modelfile = low.startswith("modelfile.")
 
-        if ext in MODEL_EXTENSIONS or ext in (".dill", ".strata", ".7z", ".modelfile", ".jinja2") or low in MODEL_CONFIG_NAMES or low.startswith("modelfile.") or low.endswith(MODEL_INDEX_SUFFIXES):
+        if ext in MODEL_EXTENSIONS or ext in (".dill", ".strata", ".modelfile", ".jinja2") or low in MODEL_CONFIG_NAMES or named_modelfile or low.endswith(MODEL_INDEX_SUFFIXES):
             want_probe = True
-        elif in_additional_tpl and ext in _TEMPLATE_SUFFIXES:
+        elif (in_additional_tpl or explicit_mode) and ext in _TEMPLATE_SUFFIXES:
             want_probe = True
-            fmt_hint = "hf_config"
         elif in_blobs and fname.startswith("sha256"):
             want_probe = True
-        elif ext in ARCHIVE_EXTENSIONS and (deep or explicit_mode):
+        elif (ext in ARCHIVE_EXTENSIONS or ext == ".7z") and (deep or explicit_mode):
             want_probe = True
         elif deep and st.st_size >= 16:
             # Deep mode: sniff EVERY regular file >= 16 bytes for renamed AI formats!
@@ -6868,7 +6867,7 @@ def discover_candidates(
 
         # Avoid opening tiny unrelated non-model files in deep mode when obviously source/text unless model config
         if deep and ext not in MODEL_EXTENSIONS and ext not in ARCHIVE_EXTENSIONS and not in_blobs and low not in MODEL_CONFIG_NAMES and not low.endswith(MODEL_INDEX_SUFFIXES):
-            if st.st_size < 24 and not low.endswith(_TEMPLATE_SUFFIXES + (".modelfile", ".7z", ".strata", ".dill")):
+            if st.st_size < 24 and not named_modelfile and not low.endswith(_TEMPLATE_SUFFIXES + (".modelfile", ".7z", ".strata", ".dill")):
                 return
 
         try:
@@ -6879,6 +6878,9 @@ def discover_candidates(
             return
         except Exception:
             return
+
+        if ext == ".dill" and head.startswith(b"\x90\xab\xcd\xef"):
+            return  # Dart and Flutter build output uses the same extension.
 
         # Skip generic config.json files outside AI model folders (unless they contain AI model keys)
         if low == "config.json" and not explicit_mode:
@@ -9149,7 +9151,9 @@ class RawTerminal:
             stdin_handle = k32.GetStdHandle(-10)
             if stdin_handle not in invalid and k32.GetConsoleMode(stdin_handle, ctypes.byref(mode)):
                 # ENABLE_EXTENDED_FLAGS is required to clear ENABLE_QUICK_EDIT_MODE.
-                if k32.SetConsoleMode(stdin_handle, (mode.value | 0x80) & ~0x40):
+                # ENABLE_VIRTUAL_TERMINAL_INPUT delivers mouse events. Older consoles reject it.
+                wanted = (mode.value | 0x80) & ~0x40
+                if k32.SetConsoleMode(stdin_handle, wanted | 0x200) or k32.SetConsoleMode(stdin_handle, wanted):
                     self._win_input = (stdin_handle, mode.value)
             h = k32.GetStdHandle(-11)
             if h not in invalid and k32.GetConsoleMode(h, ctypes.byref(mode)):

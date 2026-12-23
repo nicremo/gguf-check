@@ -41,7 +41,7 @@ class PlatformTests(OfflineCase):
             gc.discover_local_volumes()
             gc.is_windows_reparse_point("fixture")
             with gc.RawTerminal():
-                kernel.SetConsoleMode.assert_any_call((1 << 36) - 10, 0x87)
+                kernel.SetConsoleMode.assert_any_call((1 << 36) - 10, 0x287)
             kernel.SetConsoleMode.assert_any_call((1 << 36) - 10, 0x47)
             self.assertIs(kernel.GetStdHandle.restype, ctypes.c_void_p)
             self.assertIs(kernel.GetLogicalDrives.restype, ctypes.c_uint32)
