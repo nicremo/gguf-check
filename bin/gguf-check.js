@@ -3,18 +3,22 @@
 
 const { spawn, spawnSync } = require("child_process");
 const path = require("path");
+const { isatty } = require("node:tty");
 
 const SCRIPT_PATH = path.join(__dirname, "..", "python", "gguf_check.py");
 const userArgs = process.argv.slice(2);
 
 function isGermanRequested(args) {
+  // The last language option wins, as in the Python script.
+  let german = false;
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
-    if (tok === "-de" || tok === "--de") return true;
-    if (tok === "--lang=de" || tok === "--language=de") return true;
-    if ((tok === "--lang" || tok === "--language") && args[i + 1] === "de") return true;
+    if (tok === "--") break;
+    if (tok === "-de" || tok === "--de" || tok === "--lang=de" || tok === "--language=de") german = true;
+    else if (tok === "-en" || tok === "--en" || tok === "--lang=en" || tok === "--language=en") german = false;
+    else if (tok === "--lang" || tok === "--language") german = args[i + 1] === "de";
   }
-  return false;
+  return german;
 }
 
 function shouldAutoTui(args) {
@@ -46,7 +50,7 @@ function findPython() {
   if (process.env.GGUF_CHECK_PYTHON) {
     candidates.push({ cmd: process.env.GGUF_CHECK_PYTHON, prefix: [] });
   }
-  if (process.platform === "win32") {
+  else if (process.platform === "win32") {
     candidates.push(
       { cmd: "py", prefix: ["-3"] },
       { cmd: "python", prefix: [] },
@@ -80,12 +84,16 @@ function findPython() {
 const py = findPython();
 if (!py) {
   const de = isGermanRequested(userArgs);
+  if (process.env.GGUF_CHECK_PYTHON) {
+    console.error(de ? "GGUF_CHECK_PYTHON ist kein nutzbares Python ab 3.8." : "GGUF_CHECK_PYTHON must point to a working Python 3.8+ interpreter.");
+    process.exit(127);
+  }
   const installHint =
     process.platform === "darwin"
       ? "  macOS:   brew install python3   (https://www.python.org/downloads/)"
       : process.platform === "win32"
         ? "  Windows: winget install Python.Python.3.12   (https://www.python.org/downloads/)"
-        : "  Linux:   sudo apt install python3   (or your distro package manager)";
+        : `  Linux:   sudo apt install python3   (${de ? "oder über deine Paketverwaltung" : "or your distro package manager"})`;
 
   if (de) {
     console.error("Fehler: gguf-check benötigt Python 3.8 oder neuer (keine pip-Pakete nötig).");
@@ -100,7 +108,7 @@ if (!py) {
 }
 
 const finalArgs = [...py.prefix, SCRIPT_PATH];
-if (shouldAutoTui(userArgs) && process.stdin.isTTY && process.stdout.isTTY) {
+if (shouldAutoTui(userArgs) && isatty(0) && isatty(1)) {
   finalArgs.push("--tui");
 }
 finalArgs.push(...userArgs);
@@ -114,21 +122,41 @@ if (!childEnv.PYTHONUTF8 && process.platform === "win32") {
 const noop = () => {};
 process.on("SIGINT", noop);
 
+// Wait for terminal restoration before yielding the foreground job to the shell.
+// The first SIGUSR2 reports that the TUI handles Ctrl+Z, later ones that it stops.
+// Until then, and in scans without the TUI, Ctrl+Z stops both processes as usual.
+if (process.platform !== "win32" && isatty(0)) {
+  let ready = false;
+  childEnv.GGUF_CHECK_JOB_PARENT = String(process.pid);
+  process.on("SIGUSR2", () => {
+    if (ready) process.kill(process.pid, "SIGSTOP");
+    else process.on("SIGTSTP", noop);
+    ready = true;
+  });
+}
 const child = spawn(py.cmd, finalArgs, {
   stdio: "inherit",
   env: childEnv,
   windowsHide: false,
 });
 
+for (const name of ["SIGTERM", "SIGHUP"]) {
+  process.on(name, () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill(name);
+  });
+}
+
 child.on("error", (err) => {
-  console.error(`Failed to launch Python (${py.cmd}): ${err.message}`);
-  process.exit(1);
+  const text = isGermanRequested(userArgs) ? "Python konnte nicht gestartet werden" : "Failed to launch Python";
+  console.error(`${text} (${py.cmd}): ${err.message}`);
+  process.exit(2);
 });
 
 child.on("exit", (code, signal) => {
   process.removeListener("SIGINT", noop);
   if (signal) {
-    process.exit(signal === "SIGINT" ? 130 : 1);
+    const number = require("node:os").constants.signals[signal];
+    process.exit(number ? 128 + number : 2);
   }
-  process.exit(typeof code === "number" ? code : 1);
+  process.exit(typeof code === "number" ? code : 2);
 });
