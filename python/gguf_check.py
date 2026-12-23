@@ -908,8 +908,11 @@ class SafeFileReader:
 
         open_path = win_long_path(path)
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
-        if not allow_symlink and hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        if not allow_symlink:
+            if getattr(os, "O_NOFOLLOW", 0):
+                flags |= os.O_NOFOLLOW
+            elif os.path.islink(open_path):
+                raise ValueError(L("Unexpected symbolic link", "Unerwarteter symbolischer Link"))
 
         fd = os.open(open_path, flags)
         try:
@@ -2011,7 +2014,11 @@ def analyze_template_text(
     for cm in _TPL_COND_BOMB_RE.finditer(norm_text):
         cond = cm.group(1)
         if re.search(r"\b(?:message|msg|m)\.content\b", cond, re.I):
-            if re.fullmatch(r"""\s*(message|msg|m)\.content\s+is\s+mapping\s+and\s+['"]parts['"]\s+in\s+\1\.content\s*-?""", cond):
+            if re.fullmatch(
+                r"""\s*(message|msg|m)\.content\s+is\s+mapping\s+and\s+['"](?:parts|blocks)['"]\s+in\s+\1\.content"""
+                r"""(?:\s+and\s+\(ns\.assistant_format is none or ns\.assistant_format == ['"]mapping['"]\))?\s*-?""",
+                cond,
+            ):
                 continue
             # Ignore standard structural checks (think tags, tool_call tags, string type/length)
             if not re.search(r"<think>|</think>|<tool_call>|is\s+string|is\s+not\s+none|length|strip|startswith\(['\"]<", cond, re.I):
@@ -5452,7 +5459,6 @@ def scan_candidate_file(
     try:
         with SafeFileReader(
             cand.real_path,
-            allow_symlink=cand.is_hf_link,
             deadline=deadline,
             byte_budget=byte_budget,
         ) as reader:
@@ -6122,7 +6128,7 @@ def discover_candidates(
                 return
 
         try:
-            with SafeFileReader(real, allow_symlink=is_hf_link, byte_budget=4096) as sr:
+            with SafeFileReader(real, byte_budget=4096) as sr:
                 head = sr.read_at(0, 4096)
         except PermissionError:
             stats.skipped_permission += 1

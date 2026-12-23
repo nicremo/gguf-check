@@ -176,3 +176,13 @@ class DetectionTests(OfflineCase):
         self.assertTrue(
             gc.analyze_template_text(text.replace("parts", "trigger"), "test")[0]
         )
+
+    def test_assistant_format_branch(self) -> None:
+        text = (
+            '{%- elif message.content is mapping and "blocks" in message.content '
+            'and (ns.assistant_format is none or ns.assistant_format == "mapping") -%}'
+        )
+        self.assertFalse(gc.analyze_template_text(text, "test")[0])
+        self.assertTrue(
+            gc.analyze_template_text(text.replace("blocks", "trigger"), "test")[0]
+        )

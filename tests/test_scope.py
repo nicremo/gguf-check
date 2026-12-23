@@ -137,3 +137,13 @@ class ScopeTests(OfflineCase):
         text = "a" * 100 + "{{ x.__class__ }}"
         rule = gc.analyze_template_text(text, "test")[0][0]
         self.assertEqual(rule.offset, text.index("__class__"))
+
+    def test_resolved_blob_must_remain_regular(self) -> None:
+        blob = self.root / "blob"
+        blob.symlink_to(self.write("other.gguf", gguf()))
+        candidate = gc.ScanCandidate("model.gguf", str(blob), is_hf_link=True)
+        result = gc.scan_candidate_file(candidate, mode="only")
+        self.assertEqual(result["status"], "FEHLER")
+        with patch.object(gc.os, "O_NOFOLLOW", 0, create=True):
+            result = gc.scan_candidate_file(candidate, mode="only")
+            self.assertEqual(result["status"], "FEHLER")
