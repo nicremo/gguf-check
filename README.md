@@ -57,7 +57,7 @@ JSON keeps schema version 2. Use `severity` and `coverage` for each file (`schwe
 
 - **GGUF v2/v3** checks metadata, tensor dimensions and offsets, padding, gaps, appended data, chat templates, selected tokenizer inconsistencies and unusual data in weight blocks whose scale is zero. The size table covers 37 tensor types including PTQ1_0 (143). PQ2_0 (142) is a separate fork layout and is flagged as such.
 - **Safetensors** checks header bounds, data types, offsets and trailing data. **ONNX** inspects external file references in supported graph structures. **Keras and HDF5** checks look for risky configuration or code markers. HDF5 inspection is heuristic.
-- **Pickle, PyTorch, Joblib and NumPy** use static inspection, including consecutive Pickle streams, selected archive entries and object arrays. Numeric NumPy arrays receive a header check. The scanner never reconstructs Python objects from Pickle data.
+- **Pickle, PyTorch, Joblib and NumPy** use static inspection, including consecutive Pickle streams, selected archive entries and object arrays. Numeric NumPy arrays receive a header check. Compressed ZIP entries require bounded decompression to verify their size. Inspected ZIP members must be stored or use DEFLATE. The scanner never reconstructs Python objects from Pickle data.
 - **Templates and runner files** include Hugging Face cache snapshots, model configs, additional templates, Ollama manifests, template layers and Modelfiles. Checks look for suspicious expressions, hidden instructions and known campaign indicators.
 - **Host checks** look for known traces, startup entries, exposed Ollama bindings and selected MCP configurations. A match needs review. A runner setting alone does not prove infection.
 

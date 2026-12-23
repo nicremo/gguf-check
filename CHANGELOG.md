@@ -9,7 +9,11 @@ Experimental release. The standalone scanner continues to use only the Python st
 - Fixed exit code 0 when an explicitly requested target could not be checked at all. Unreadable targets, empty targets and failed repository requests now return 2. An alert still takes precedence.
 - Added optional `--strict` for partial or unclear results. Without it, a partial check with no alert can still return 0. Reports distinguish planned sampling from interrupted or incomplete checks.
 - Kept the existing CLI switches and JSON schema version 2. Added `--quick`, `--language`, summary counts and additional English field names. The CLI self-test supports JSON output.
-- Protected scanned files and unrelated existing files from report replacement. Choose a new filename or an earlier report.
+- Protected scanned files and unrelated existing files from report replacement. Choose a new filename or an earlier report in the same format. Empty placeholder files are protected too. Self-test JSON reports can be updated.
+- The launcher now returns 127 for an unusable Python override or missing interpreter, 2 for a launch error, and 128 plus the signal number when the child is killed by a signal (for example 143 for SIGTERM).
+- A detected broken output pipe returns 2 without a traceback. If the entire output reached the pipe before the reader closed, the original scan result still applies.
+- Unreadable startup checks or invalid MCP configurations can produce host status `ERROR` (`FEHLER` in German). Strict mode counts these as incomplete checks.
+- Invalid limits return 2. `--max-file-seconds` must be positive and finite. `--max-zero-scale-mb` must be a nonnegative integer.
 
 ### Inspection
 
@@ -19,6 +23,7 @@ Experimental release. The standalone scanner continues to use only the Python st
 
 ### Reliability
 
-- Bounded archive reads, directory allocation and decompression. Batched GGUF string-array reads and skipped numeric NumPy array bodies.
+- Bounded archive reads, directory allocation and decompression. Batched GGUF string-array reads and skipped uncompressed numeric NumPy array bodies. Compressed entries are checked against actual expansion limits. ZIP compression other than stored or DEFLATE is unsupported for inspected members.
 - Improved cancellation, terminal restoration, signal forwarding, closed-pipe handling, language selection, control-character filtering and launcher errors.
+- The findings screen now shows incomplete checks, sampling and system alerts. HTML counts include Ollama results. JSON escapes direction controls while preserving decoded paths.
 - Added offline regression tests and 80 synthetic cases. No sample files are shipped in the npm package.
