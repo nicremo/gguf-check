@@ -833,8 +833,7 @@ def check_cloud_placeholder(path: str, st: Optional[os.stat_result] = None) -> O
             return None
     elif os.name == "nt":
         try:
-            get_attrs = ctypes.windll.kernel32.GetFileAttributesW
-            get_attrs.restype = ctypes.c_uint32
+            get_attrs = _win_api().GetFileAttributesW
             attrs = get_attrs(win_long_path(path))
             if attrs == 0xFFFFFFFF:
                 return None
@@ -846,12 +845,30 @@ def check_cloud_placeholder(path: str, st: Optional[os.stat_result] = None) -> O
     return None
 
 
+def _win_api() -> Any:
+    """Declare handles, pointers and unsigned Win32 return values before use."""
+    kernel = ctypes.windll.kernel32
+    handle, dword = ctypes.c_void_p, ctypes.c_uint32
+    for name, result, args in (
+        ("GetFileAttributesW", dword, [ctypes.c_wchar_p]),
+        ("GetLogicalDrives", dword, []),
+        ("GetDriveTypeW", dword, [ctypes.c_wchar_p]),
+        ("GetStdHandle", handle, [dword]),
+        ("GetConsoleMode", ctypes.c_int, [handle, ctypes.POINTER(dword)]),
+        ("SetConsoleMode", ctypes.c_int, [handle, dword]),
+        ("GetConsoleOutputCP", dword, []),
+        ("SetConsoleOutputCP", ctypes.c_int, [dword]),
+    ):
+        func = getattr(kernel, name)
+        func.argtypes, func.restype = args, result
+    return kernel
+
+
 def is_windows_reparse_point(path: str) -> bool:
     if os.name != "nt":
         return False
     try:
-        get_attrs = ctypes.windll.kernel32.GetFileAttributesW
-        get_attrs.restype = ctypes.c_uint32
+        get_attrs = _win_api().GetFileAttributesW
         attrs = get_attrs(win_long_path(path))
         return attrs != 0xFFFFFFFF and bool(attrs & 0x00000400)
     except Exception:
@@ -912,7 +929,7 @@ class SafeFileReader:
         if not allow_symlink:
             if getattr(os, "O_NOFOLLOW", 0):
                 flags |= os.O_NOFOLLOW
-            elif os.path.islink(open_path):
+            elif os.path.islink(open_path) or is_windows_reparse_point(path):
                 raise ValueError(L("Unexpected symbolic link", "Unerwarteter symbolischer Link"))
 
         fd = os.open(open_path, flags)
@@ -5881,7 +5898,7 @@ def discover_local_volumes() -> Tuple[List[Tuple[str, str]], List[str]]:
 
     if os.name == "nt":
         try:
-            k32 = ctypes.windll.kernel32
+            k32 = _win_api()
             bitmask = k32.GetLogicalDrives()
             for i in range(26):
                 if bitmask & (1 << i):
@@ -6969,10 +6986,10 @@ class TerminalUI:
 
     def _init_windows_vt(self) -> bool:
         try:
-            k32 = ctypes.windll.kernel32
+            k32 = _win_api()
             std_id = -12 if self.stream is sys.stderr else -11
             handle = k32.GetStdHandle(std_id)
-            if handle in (0, -1):
+            if handle in (None, 0, -1, ctypes.c_void_p(-1).value):
                 return False
             mode = ctypes.c_uint32()
             if not k32.GetConsoleMode(handle, ctypes.byref(mode)):
@@ -7002,7 +7019,7 @@ class TerminalUI:
             pass
         if os.name == "nt" and self._win_handle is not None and self._win_old_mode is not None:
             try:
-                ctypes.windll.kernel32.SetConsoleMode(self._win_handle, self._win_old_mode)
+                _win_api().SetConsoleMode(self._win_handle, self._win_old_mode)
             except Exception:
                 pass
 
@@ -8299,6 +8316,8 @@ class RawTerminal:
         self._win_handle: Any = None
         self._win_old_mode: Optional[int] = None
         self._win_old_cp: Optional[int] = None
+        self._win_input: Optional[Tuple[int, int]] = None
+        self._pending_sig = 0
         self._active = False
         self._ev_buf: "collections.deque[Tuple[str, Any]]" = collections.deque()
 
@@ -8306,10 +8325,16 @@ class RawTerminal:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ValueError(L("Full-screen TUI (--tui) requires an interactive terminal (TTY).", "Die Vollbild-TUI (--tui) benötigt ein interaktives Terminal (TTY)."))
         if os.name == "nt":
-            k32 = ctypes.windll.kernel32
-            h = k32.GetStdHandle(-11)
+            k32 = _win_api()
             mode = ctypes.c_uint32()
-            if h not in (0, -1) and k32.GetConsoleMode(h, ctypes.byref(mode)):
+            invalid = (None, 0, -1, ctypes.c_void_p(-1).value)
+            stdin_handle = k32.GetStdHandle(-10)
+            if stdin_handle not in invalid and k32.GetConsoleMode(stdin_handle, ctypes.byref(mode)):
+                # ENABLE_EXTENDED_FLAGS is required to clear ENABLE_QUICK_EDIT_MODE.
+                if k32.SetConsoleMode(stdin_handle, (mode.value | 0x80) & ~0x40):
+                    self._win_input = (stdin_handle, mode.value)
+            h = k32.GetStdHandle(-11)
+            if h not in invalid and k32.GetConsoleMode(h, ctypes.byref(mode)):
                 self._win_handle = h
                 self._win_old_mode = mode.value
                 # ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
@@ -8329,6 +8354,18 @@ class RawTerminal:
             self._fd = sys.stdin.fileno()
             self._old_termios = termios.tcgetattr(self._fd)
             tty.setraw(self._fd)
+            # Let the terminal suspend the shell's foreground job, including
+            # launchers and pipeline peers. Never broadcast a signal ourselves.
+            try:
+                if os.tcgetpgrp(self._fd) == os.getpgrp() and os.getsid(0) != os.getpgrp():
+                    attrs = termios.tcgetattr(self._fd)
+                    attrs[3] |= termios.ISIG
+                    disabled = os.fpathconf(self._fd, "PC_VDISABLE")
+                    attrs[6][termios.VINTR] = attrs[6][termios.VQUIT] = bytes([disabled & 255])
+                    attrs[6][termios.VSUSP] = b"\x1a"
+                    termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+            except (OSError, ValueError, termios.error):
+                pass
             if hasattr(signal, "SIGWINCH"):
                 self._prev_winch = signal.getsignal(signal.SIGWINCH)
                 signal.signal(signal.SIGWINCH, self._on_winch)
@@ -8344,13 +8381,31 @@ class RawTerminal:
         return self
 
     def _signal(self, sig: int, frame: Any) -> None:
+        if not self._pending_sig or self._pending_sig == signal.SIGTSTP:
+            self._pending_sig = sig
+
+    def process_signal(self) -> int:
+        """Handle pending signals only between terminal operations."""
+        sig = self._pending_sig
+        if not sig:
+            return 0
+        self._pending_sig = 0
         if sig == signal.SIGTSTP:
             self.__exit__()
+            # Tell our launcher to stop only after terminal restoration.
+            if os.environ.get("GGUF_CHECK_JOB_PARENT") == str(os.getppid()):
+                try:
+                    kind = os.fstat(3).st_mode
+                    if not (stat.S_ISSOCK(kind) or stat.S_ISFIFO(kind)):
+                        return 129
+                    os.write(3, b"Z")
+                except OSError:
+                    return 129
             os.kill(os.getpid(), signal.SIGSTOP)
             self.__enter__()
             self.resized = True
-            return
-        raise SystemExit(128 + sig)
+            return 0
+        return 128 + sig
 
     def __exit__(self, *_: Any) -> None:
         for sig, previous in getattr(self, "_handlers", {}).items():
@@ -8363,21 +8418,27 @@ class RawTerminal:
             except Exception:
                 pass
         if os.name == "nt":
+            if self._win_input is not None:
+                try:
+                    _win_api().SetConsoleMode(*self._win_input)
+                except OSError:
+                    pass
+                self._win_input = None
             if self._win_handle is not None and self._win_old_mode is not None:
                 try:
-                    ctypes.windll.kernel32.SetConsoleMode(self._win_handle, self._win_old_mode)
+                    _win_api().SetConsoleMode(self._win_handle, self._win_old_mode)
                 except Exception:
                     pass
             if self._win_old_cp is not None:
                 try:
-                    ctypes.windll.kernel32.SetConsoleOutputCP(self._win_old_cp)
+                    _win_api().SetConsoleOutputCP(self._win_old_cp)
                 except Exception:
                     pass
         else:
             if self._fd is not None and self._old_termios is not None:
                 try:
                     import termios
-                    termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_termios)
+                    termios.tcsetattr(self._fd, termios.TCSANOW, self._old_termios)
                 except Exception:
                     pass
             if hasattr(signal, "SIGWINCH") and self._prev_winch is not None:
@@ -8452,7 +8513,9 @@ class RawTerminal:
         assert self._fd is not None
         try:
             rlist, _, _ = select.select([self._fd], [], [], timeout)
-        except (InterruptedError, OSError):
+        except OSError as exc:
+            if not isinstance(exc, InterruptedError) and exc.errno != errno.EINTR:
+                return ("EOF", None)
             if self.resized:
                 self.resized = False
                 return ("RESIZE", self.size())
@@ -8471,8 +8534,8 @@ class RawTerminal:
 
     def _map_single_char(self, ch: str) -> Tuple[str, Any]:
         if ch == "\x1a" and os.name == "posix" and self._active:
-            self._signal(signal.SIGTSTP, None)
-            return ("RESIZE", self.size())
+            # No controlling shell job. Stopping only the child would strand the launcher.
+            return ("KEY", "NONE")
         if ch == "\x03":
             return ("KEY", "CTRL_C")
         if ch in ("\r", "\n"):
@@ -10417,7 +10480,15 @@ def run_tui_app(
                 frame = app.render_frame(cur_size[0], cur_size[1])
                 term.present(frame)
                 dirty = False
+            pending = term.process_signal()
+            if pending:
+                app.exit_code = pending
+                break
             ev = term.read_event(timeout=0.08)
+            pending = term.process_signal()
+            if pending:
+                app.exit_code = pending
+                break
             if ev and ev[0] == "EOF":
                 app.exit_code = 130
                 break

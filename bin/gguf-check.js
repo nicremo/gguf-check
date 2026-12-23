@@ -118,11 +118,24 @@ if (!childEnv.PYTHONUTF8 && process.platform === "win32") {
 const noop = () => {};
 process.on("SIGINT", noop);
 
+// Wait for terminal restoration before yielding the foreground job to the shell.
+const jobControl = process.platform !== "win32" && process.stdin.isTTY &&
+  finalArgs.some(arg => ["--tui", "--interactive", "-i"].includes(arg));
+if (jobControl) {
+  childEnv.GGUF_CHECK_JOB_PARENT = String(process.pid);
+  process.on("SIGTSTP", noop);
+}
 const child = spawn(py.cmd, finalArgs, {
-  stdio: "inherit",
+  stdio: jobControl ? ["inherit", "inherit", "inherit", "pipe"] : "inherit",
   env: childEnv,
   windowsHide: false,
 });
+
+if (jobControl && child.stdio[3]) {
+  child.stdio[3].on("data", data => {
+    if (data.includes("Z")) process.kill(process.pid, "SIGSTOP");
+  });
+}
 
 for (const name of ["SIGTERM", "SIGHUP"]) {
   process.on(name, () => {
