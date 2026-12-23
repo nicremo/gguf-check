@@ -2232,6 +2232,7 @@ class GGUFHeaderInfo:
     tokenizer_refs: Dict[str, Tuple[int, int, int]]  # key -> (elem_type, count, byte_offset)
     extra_text: List[Tuple[str, str]] = field(default_factory=list)
     metadata_partial: bool = False
+    invalid_utf8: bool = False
 
 
 @dataclass
@@ -2240,6 +2241,15 @@ class _MetadataText:
     entries: int = 65536
     partial: bool = False
     values: List[Tuple[str, str]] = field(default_factory=list)
+
+    invalid_utf8: bool = False
+
+    def decode(self, raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            self.invalid_utf8 = True
+            return raw.decode("utf-8", "replace")
 
     def array(self, reader: Any, key: str, count: int, endian: str) -> None:
         items = []
@@ -2257,7 +2267,7 @@ class _MetadataText:
                 reader.skip(length)
                 continue
             self.remaining -= length
-            items.append(reader.read(length).decode("utf-8", "replace"))
+            items.append(self.decode(reader.read(length)))
         if items:
             self.values.append((key, "\n".join(items)))
 
@@ -2302,7 +2312,7 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
         raise InvalidHeader(L("GGUF metadata nested too deeply", "GGUF-Metadaten zu tief verschachtelt"))
     if vtype == 8:
         raw = _gguf_read_str(r, endian)
-        return raw.decode("utf-8", errors="replace")
+        return extra.decode(raw)
     if vtype == 9:
         et = _gguf_unpack(r, "I", endian)
         n = _gguf_unpack(r, "Q", endian)
@@ -2311,7 +2321,11 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
         data_pos = r.tell()
         if key in ("tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.ggml.merges") and depth == 0:
             tok_refs[key] = (et, n, data_pos)
-        if et in GGUF_SCALAR_FMT:
+        if et == 7:
+            for start in range(0, n, 65536):
+                if r.read(min(n - start, 65536)).strip(b"\x00\x01"):
+                    raise InvalidHeader(L("Invalid boolean array", "Ungültiges Wahrheitswert-Array"))
+        elif et in GGUF_SCALAR_FMT:
             r.skip(GGUF_SCALAR_FMT[et][1] * n)
         elif et == 8:
             if key not in tok_refs:
@@ -2354,8 +2368,6 @@ def gguf_tensor_byte_size(dims: Tuple[int, ...], ggml_type: int) -> Tuple[Option
     if spec is None:
         return None, True, n_elems
     _, blk_elems, blk_bytes = spec
-    if n_elems == 0:
-        return 0, True, 0
     ne0 = dims[0] if dims else 1
     if ne0 % blk_elems != 0:
         return None, False, n_elems
@@ -2391,6 +2403,9 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
     anomalies: List[str] = []
     tok_refs: Dict[str, Tuple[int, int, int]] = {}
     extra = _MetadataText()
+    if big_endian and version == 2:
+        # Keep inspecting nonstandard v2 files, including their trailing data.
+        anomalies.append(L("Big-endian requires GGUF v3", "Big-Endian erfordert GGUF v3"))
 
     for _ in range(n_kv):
         if reader.tell() > MAX_GGUF_HEADER_BUDGET:
@@ -2398,7 +2413,7 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         raw_key = _gguf_read_str(reader, endian)
         if b"\x00" in raw_key:
             anomalies.append(L("Metadata key contains embedded NUL byte", "Metadatenschlüssel enthält eingebettetes NUL-Byte"))
-        key = raw_key.decode("utf-8", errors="replace")
+        key = extra.decode(raw_key)
         vtype = _gguf_unpack(reader, "I", endian)
         if key == "general.alignment" and vtype != 4:
             anomalies.append(L("Alignment must be UINT32", "Ausrichtung muss UINT32 sein"))
@@ -2433,7 +2448,7 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
             anomalies.append(L("Tensor name exceeds 63 bytes", "Tensorname länger als 63 Bytes"))
         if b"\x00" in raw_name:
             anomalies.append(L("Tensor name contains embedded NUL byte", "Tensorname enthält eingebettetes NUL-Byte"))
-        tname = raw_name.decode("utf-8", errors="replace")
+        tname = extra.decode(raw_name)
         if tname in seen_tnames:
             dup_tensors.append(tname)
         seen_tnames.add(tname)
@@ -2443,14 +2458,19 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         if nd > 4:
             anomalies.append(L(f"Tensor {escape_terminal(tname, 48)} has {nd} dimensions (maximum 4)", f"Tensor {escape_terminal(tname, 48)} hat {nd} Dimensionen (höchstens 4)"))
         dims = struct.unpack(f"{endian}{nd}Q", reader.read(8 * nd)) if nd else ()
-        if not dims or 0 in dims or math.prod(dims) >= (1 << 63):
-            anomalies.append(L("Invalid tensor dimensions", "Ungültige Tensorabmessungen"))
+        # ggml defaults absent axes to 1 and permits empty tensors.
+        elements = 1
+        for axis in dims:
+            elements *= axis
+            if axis >= 1 << 63 or elements >= 1 << 63:
+                anomalies.append(L("Invalid tensor dimensions", "Ungültige Tensorabmessungen"))
+                break
         ttype = _gguf_unpack(reader, "I", endian)
         rel_off = _gguf_unpack(reader, "Q", endian)
         bsize, row_ok, nelems = gguf_tensor_byte_size(dims, ttype)
         if not row_ok:
             anomalies.append(
-                L(f"Tensor {escape_terminal(tname, 48)}: first dim {dims[0]} not divisible by block size", f"Tensor {escape_terminal(tname, 48)}: erste Dimension {dims[0]} nicht durch Blockgröße teilbar")
+                L(f"Tensor {escape_terminal(tname, 48)}: first dim {dims[0] if dims else 1} not divisible by block size", f"Tensor {escape_terminal(tname, 48)}: erste Dimension {dims[0] if dims else 1} nicht durch Blockgröße teilbar")
             )
         tensors.append(GGUFTensorInfo(tname, dims, ttype, rel_off, nelems, bsize, row_ok))
 
@@ -2490,6 +2510,7 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         tokenizer_refs=tok_refs,
         extra_text=extra.values,
         metadata_partial=extra.partial,
+        invalid_utf8=extra.invalid_utf8,
     )
 
 
@@ -3109,6 +3130,8 @@ def scan_gguf(
     res["architektur"] = str(hdr.meta.get("general.architecture") or "")
     res["alignment"] = hdr.alignment
 
+    if hdr.invalid_utf8:
+        res["hinweise"].append(L("Invalid UTF-8 in GGUF text", "Ungültiges UTF-8 in GGUF-Texten"))
     if hdr.duplicate_keys:
         findings.append(RuleFinding(
             id="FMT-002",
@@ -3283,6 +3306,33 @@ def scan_gguf(
     else:
         coverage["tokenizer"] = "nicht angefordert"
 
+    def check_hash() -> None:
+        if not reader.remote and (deep or (any(f.score >= 55 for f in findings) and reader.size <= (16 << 30))):
+            if progress_cb:
+                progress_cb(L("Checking SHA-256 against IOCs", "SHA-256 gegen Kampagnen-IOCs prüfen"))
+            try:
+                sha = compute_sha256_file(reader, progress_cb=progress_cb)
+                res["sha256"] = sha
+                coverage["sha256_ioc"] = "vollständig"
+                if sha in KNOWN_MALICIOUS_FILE_SHA256:
+                    desc, _ = KNOWN_MALICIOUS_FILE_SHA256[sha]
+                    findings.append(RuleFinding(
+                        id="IOC-001",
+                        titel=L("Exact SHA-256 match: known malicious model file", "Exakter SHA-256-Treffer: Gemeldete Schad-Modelldatei"),
+                        kategorie="ioc",
+                        schweregrad="KRITISCH",
+                        score=100,
+                        konfidenz="hoch",
+                        region="gesamtdatei",
+                        beleg=f"SHA-256 {sha[:16]}... = {desc}",
+                        bedeutung=L("This file is cryptographically identical to a published Malspark malware file.", "Diese Datei ist kryptografisch identisch mit einer veröffentlichten Malspark-Schaddatei."),
+                        aktion=L("Remove/isolate immediately. If executed, disconnect from network and rotate passwords.", "Modell sofort entfernen/isolieren. Falls genutzt: Gerät vom Netz nehmen und Passwörter ändern."),
+                    ))
+            except ScanLimitError:
+                coverage["sha256_ioc"] = "unvollständig (Budget)"
+        else:
+            coverage["sha256_ioc"] = "nicht angefordert"
+
     # Handle 0-tensor metadata-only GGUF (still check trailing bytes!)
     if not hdr.tensors:
         res["hinweise"].append(L("No tensors (metadata-only file)", "keine Tensoren, nur Metadaten"))
@@ -3312,12 +3362,36 @@ def scan_gguf(
                     bedeutung=L("Metadata-only GGUF carries unexpected data at end of file.", "Eine GGUF-Datei ohne Tensoren trägt unerwartete Nutzdaten am Dateiende."),
                     aktion=L("Isolate this file and do not open it.", "Datei isolieren und nicht öffnen."),
                 ))
+        check_hash()
         res["gelesene_bytes"] = reader.bytes_read
         if not reader.check_stable():
             coverage["dateikopf"] = "unvollständig"
         return _finalize_artifact_result(res, findings, coverage)
 
     # 3. Validate Tensor Intervals (alignment, overlap, truncation, unknown types)
+    # Each shard starts at zero. ggml computes offsets in directory order.
+    expected: Optional[int] = 0
+    layout_noted = False
+    for tensor in hdr.tensors:
+        misaligned = tensor.rel_offset % hdr.alignment != 0
+        if misaligned or (not layout_noted and expected is not None and tensor.rel_offset != expected):
+            layout_noted = True
+            # Aligned gaps can be legitimate in other readers.
+            title = (L("Unaligned tensor offset", "Falsch ausgerichteter Tensor-Offset") if misaligned else
+                     L("Tensor layout differs from ggml", "Tensoranordnung weicht von ggml ab"))
+            findings.append(RuleFinding(
+                "FMT-001", title, "struktur", "AUFFÄLLIG" if misaligned else "HINWEIS",
+                55 if misaligned else 20, "hoch",
+                f"{escape_terminal(tensor.name, 48)}: {tensor.rel_offset}, alignment={hdr.alignment}" +
+                (f", ggml={expected}" if expected is not None else ""),
+                L("ggml requires consecutive aligned tensors.", "ggml erwartet fortlaufend ausgerichtete Tensoren."),
+                L("Verify the model layout.", "Tensoranordnung prüfen."), "tensor_dir"))
+            if misaligned:
+                break
+        if tensor.byte_size is None:
+            expected = None
+        elif expected is not None:
+            expected += tensor.byte_size + (-tensor.byte_size % hdr.alignment)
     ts = sorted(hdr.tensors, key=lambda x: x.rel_offset)
     unknown_types: Set[int] = set()
     truncated_tensors: List[str] = []
@@ -3624,32 +3698,7 @@ def scan_gguf(
     else:
         coverage["zero_scale"] = "nicht angefordert"
 
-    # 8. Full SHA-256 hash against published Malspark IOCs (deep mode or if suspicious)
-    if not reader.remote and (deep or (any(f.score >= 55 for f in findings) and reader.size <= (16 << 30))):
-        if progress_cb:
-            progress_cb(L("Checking SHA-256 against IOCs", "SHA-256 gegen Kampagnen-IOCs prüfen"))
-        try:
-            sha = compute_sha256_file(reader, progress_cb=progress_cb)
-            res["sha256"] = sha
-            coverage["sha256_ioc"] = "vollständig"
-            if sha in KNOWN_MALICIOUS_FILE_SHA256:
-                desc, _ = KNOWN_MALICIOUS_FILE_SHA256[sha]
-                findings.append(RuleFinding(
-                    id="IOC-001",
-                    titel=L("Exact SHA-256 match: known malicious model file", "Exakter SHA-256-Treffer: Gemeldete Schad-Modelldatei"),
-                    kategorie="ioc",
-                    schweregrad="KRITISCH",
-                    score=100,
-                    konfidenz="hoch",
-                    region="gesamtdatei",
-                    beleg=f"SHA-256 {sha[:16]}... = {desc}",
-                    bedeutung=L("This file is cryptographically identical to a published Malspark malware file.", "Diese Datei ist kryptografisch identisch mit einer veröffentlichten Malspark-Schaddatei."),
-                    aktion=L("Remove/isolate immediately. If executed, disconnect from network and rotate passwords.", "Modell sofort entfernen/isolieren. Falls genutzt: Gerät vom Netz nehmen und Passwörter ändern."),
-                ))
-        except ScanLimitError:
-            coverage["sha256_ioc"] = "unvollständig (Budget)"
-    else:
-        coverage["sha256_ioc"] = "nicht angefordert"
+    check_hash()
 
     if not reader.check_stable():
         coverage["dateikopf"] = "unvollständig"
@@ -3844,11 +3893,18 @@ def scan_safetensors(
         if bits is None:
             unknown_dtypes.add(dtype)
         else:
-            elems = 1
+            # Even an empty tensor needs representable strides.
+            nbits = bits
             for dim in shape:
-                elems *= dim
-            if (elems * bits) % 8 != 0 or ((elems * bits) // 8) != (end - beg):
-                size_mismatch.append(f"{name} ({dtype}, erwartet {(elems * bits) // 8} B, Bereich {end - beg} B)")
+                if dim and dim > ((1 << 64) - 1) // nbits:
+                    size_mismatch.append(f"{name} ({dtype}, overflow)")
+                    break
+                nbits *= dim or 1
+            else:
+                if 0 in shape:
+                    nbits = 0
+                if nbits != (end - beg) * 8:
+                    size_mismatch.append(f"{name} ({dtype}, {nbits} bits, {end - beg} B)")
 
     res["tensoren"] = tensor_count
     if oob_tensors:
@@ -4954,29 +5010,45 @@ def _inspect_onnx_tensor_proto(buf: bytes, start: int, end: int, base_dir: str, 
 
 
 def _inspect_onnx_graph_proto(buf: bytes, start: int, end: int, base_dir: str, findings: List[RuleFinding], depth: int = 0, function: bool = False) -> None:
+    _onnx_graph_fields(_pb_iter_fields, _inspect_onnx_tensor_proto, buf, start, end, base_dir, findings, depth, function)
+
+
+def _onnx_graph_fields(fields: Callable[..., Iterable[Any]], tensor: Callable[..., None], source: Any,
+                       start: int, end: int, base_dir: str, findings: List[RuleFinding],
+                       depth: int, function: bool) -> None:
+    """Share the ONNX field numbers and recursion limits between both readers."""
     if depth > 16:
         raise ScanLimitError("ONNX depth")
-    for fnum, wtype, val in _pb_iter_fields(buf, start, end):
-        if function and fnum != 7:
+
+    def sparse(span: Tuple[int, int]) -> None:
+        for key, wire, value in fields(source, *span, max_fields=32):
+            if key in (1, 2) and wire == 2:
+                tensor(source, *value, base_dir, findings)
+
+    def attribute(span: Tuple[int, int]) -> None:
+        for key, wire, value in fields(source, *span, max_fields=32):
+            if wire != 2:
+                continue
+            if key in (5, 10):
+                tensor(source, *value, base_dir, findings)
+            elif key in (22, 23):
+                sparse(value)
+            elif key in (6, 11):
+                _onnx_graph_fields(fields, tensor, source, *value, base_dir, findings, depth + 1, False)
+
+    for key, wire, value in fields(source, start, end):
+        if wire != 2:
             continue
-        if fnum == 5 and wtype == 2:
-            _inspect_onnx_tensor_proto(buf, val[0], val[1], base_dir, findings)
-        elif fnum == 15 and wtype == 2:  # GraphProto.sparse_initializer
-            for sf, sw, sv in _pb_iter_fields(buf, val[0], val[1], max_fields=32):
-                if sf in (1, 2) and sw == 2:
-                    _inspect_onnx_tensor_proto(buf, sv[0], sv[1], base_dir, findings)
-        elif fnum == (7 if function else 1) and wtype == 2:
-            for nf, nw, nv in _pb_iter_fields(buf, val[0], val[1], max_fields=128):
-                if nf == 5 and nw == 2:  # NodeProto.attribute (AttributeProto)
-                    for af, aw, av in _pb_iter_fields(buf, nv[0], nv[1], max_fields=32):
-                        if af in (5, 10) and aw == 2:
-                            _inspect_onnx_tensor_proto(buf, av[0], av[1], base_dir, findings)
-                        elif af in (22, 23) and aw == 2:
-                            for sf, sw, sv in _pb_iter_fields(buf, av[0], av[1], max_fields=32):
-                                if sf in (1, 2) and sw == 2:
-                                    _inspect_onnx_tensor_proto(buf, sv[0], sv[1], base_dir, findings)
-                        elif af in (6, 11) and aw == 2:
-                            _inspect_onnx_graph_proto(buf, av[0], av[1], base_dir, findings, depth + 1)
+        if key == (7 if function else 1):
+            for nk, nw, nv in fields(source, *value, max_fields=128):
+                if nk == 5 and nw == 2:
+                    attribute(nv)
+        elif function and key == 11:
+            attribute(value)  # FunctionProto.attribute_proto
+        elif not function and key == 5:
+            tensor(source, *value, base_dir, findings)
+        elif not function and key == 15:
+            sparse(value)
 
 
 def _pb_stream_varint(reader: SafeFileReader, pos: int, end: int) -> Tuple[int, int]:
@@ -5070,29 +5142,23 @@ def _inspect_onnx_tensor_stream(
 def _inspect_onnx_graph_stream(
     reader: SafeFileReader, start: int, end: int, base_dir: str, findings: List[RuleFinding], depth: int = 0, function: bool = False
 ) -> None:
-    if depth > 16:
-        raise ScanLimitError("ONNX depth")
-    for fnum, wtype, val in _pb_stream_iter_fields(reader, start, end):
-        if function and fnum != 7:
-            continue
-        if fnum == 5 and wtype == 2:
-            _inspect_onnx_tensor_stream(reader, val[0], val[1], base_dir, findings)
-        elif fnum == 15 and wtype == 2:  # GraphProto.sparse_initializer
-            for sf, sw, sv in _pb_stream_iter_fields(reader, val[0], val[1], max_fields=32):
-                if sf in (1, 2) and sw == 2:
-                    _inspect_onnx_tensor_stream(reader, sv[0], sv[1], base_dir, findings)
-        elif fnum == (7 if function else 1) and wtype == 2:
-            for nf, nw, nv in _pb_stream_iter_fields(reader, val[0], val[1], max_fields=128):
-                if nf == 5 and nw == 2:  # NodeProto.attribute
-                    for af, aw, av in _pb_stream_iter_fields(reader, nv[0], nv[1], max_fields=32):
-                        if af in (5, 10) and aw == 2:
-                            _inspect_onnx_tensor_stream(reader, av[0], av[1], base_dir, findings)
-                        elif af in (22, 23) and aw == 2:
-                            for sf, sw, sv in _pb_stream_iter_fields(reader, av[0], av[1], max_fields=32):
-                                if sf in (1, 2) and sw == 2:
-                                    _inspect_onnx_tensor_stream(reader, sv[0], sv[1], base_dir, findings)
-                        elif af in (6, 11) and aw == 2:
-                            _inspect_onnx_graph_stream(reader, av[0], av[1], base_dir, findings, depth + 1)
+    _onnx_graph_fields(_pb_stream_iter_fields, _inspect_onnx_tensor_stream, reader, start, end, base_dir, findings, depth, function)
+
+
+def _onnx_training(fields: Callable[..., Iterable[Any]], graph: Callable[..., None], source: Any,
+                   span: Tuple[int, int], base_dir: str, findings: List[RuleFinding]) -> None:
+    graphs = []
+    for key, wire, value in fields(source, *span):
+        if wire == 2 and key in (1, 2):  # initialization, algorithm
+            if len(graphs) >= 16:
+                raise ScanLimitError("ONNX training graphs")
+            graphs.append(value)
+        elif wire == 2 and key == 7:
+            # Preserve inspection of nonstandard function nodes previously found here.
+            graph(source, *span, base_dir, findings, function=True)
+            break
+    for value in graphs:
+        graph(source, *value, base_dir, findings)
 
 
 def scan_onnx(
@@ -5138,7 +5204,9 @@ def scan_onnx(
                     graph_seen = True
                     _inspect_onnx_graph_proto(buf, val[0], val[1], base_dir, findings)
                 elif fnum == 20 and wtype == 2:
-                    _inspect_onnx_graph_proto(buf, val[0], val[1], base_dir, findings, function=True)
+                    _onnx_training(_pb_iter_fields, _inspect_onnx_graph_proto, buf, val, base_dir, findings)
+                elif fnum == 25 and wtype == 2:
+                    _inspect_onnx_graph_proto(buf, *val, base_dir, findings, function=True)
                 elif fnum == 8 and wtype == 2:  # ModelProto.opset_import
                     for of, ow, ov in _pb_iter_fields(buf, val[0], val[1], max_fields=16):
                         if of == 1 and ow == 2:
@@ -5158,7 +5226,9 @@ def scan_onnx(
                     graph_seen = True
                     _inspect_onnx_graph_stream(reader, val[0], val[1], base_dir, findings)
                 elif fnum == 20 and wtype == 2:
-                    _inspect_onnx_graph_stream(reader, val[0], val[1], base_dir, findings, function=True)
+                    _onnx_training(_pb_stream_iter_fields, _inspect_onnx_graph_stream, reader, val, base_dir, findings)
+                elif fnum == 25 and wtype == 2:
+                    _inspect_onnx_graph_stream(reader, *val, base_dir, findings, function=True)
                 elif fnum == 8 and wtype == 2:
                     a, b = val
                     if b - a <= 4096:
@@ -5753,8 +5823,6 @@ def scan_archive_safe(
 def sniff_format_from_bytes(head: bytes, filename: str, file_size: int) -> Optional[str]:
     """Identify AI model format from magic bytes first, then filename extension."""
     low = os.path.basename(filename).lower()
-    if low.endswith((".dill", ".pickle")):
-        return "pickle"
     if low.endswith((".j2", ".jinja2", ".modelfile")) or low.startswith("modelfile."):
         return "hf_config"
     if head.startswith((b"7z\xbc\xaf\x27\x1c", b"STRATA\x00\x01")):
@@ -5768,7 +5836,7 @@ def sniff_format_from_bytes(head: bytes, filename: str, file_size: int) -> Optio
     if head.startswith(b"PK\x03\x04"):
         if low.endswith(".keras"):
             return "keras"
-        if low.endswith((".pt", ".pth", ".bin", ".ckpt", ".npz")):
+        if low.endswith((".pt", ".pth", ".bin", ".ckpt", ".npz", ".pickle", ".dill")):
             return "pickle"
         if low.endswith(".zip"):
             return "archive"
@@ -5800,7 +5868,7 @@ def sniff_format_from_bytes(head: bytes, filename: str, file_size: int) -> Optio
         if file_size <= 16384 and b"\x00" not in head and (not head or head[0] != 0x80) and not head.rstrip().endswith(b"."):
             return None
         return "pickle"
-    if low.endswith((".pkl", ".pickle", ".pt", ".ckpt", ".joblib")):
+    if low.endswith((".pkl", ".pickle", ".dill", ".pt", ".ckpt", ".joblib")):
         return "pickle"
     if low.endswith(".safetensors"):
         return "safetensors"
