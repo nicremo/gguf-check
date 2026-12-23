@@ -17,6 +17,9 @@ Experimental release. The standalone scanner continues to use only the Python st
 
 ### Inspection
 
+- Preserved incomplete results across duplicate names, truncated metadata, skipped model entries, compressed stream tails and oversized tensor gaps. A damaged member no longer stops inspection of independent archive entries. Reports distinguish partial checks from planned samples and empty results.
+- Checked Pickle preambles in PyTorch archives, nested ZIP members and ONNX sparse tensor references. Separated NumPy field names from object dtypes. Sampled HDF5 weight markers inside Keras archives.
+- Checked original template line boundaries alongside bounded literal normalization. Added support for additional `.jinja2` templates and `.modelfile` filenames. Reduced false alarms on descriptive PowerShell labels and optional Safetensors metadata.
 - Expanded GGUF layout, metadata, gap, overlay, tokenizer and zero-scale checks. Added PTQ1_0 and identified PQ2_0 as a fork type. Reduced false positives on flat Q4_K blocks and common multimodal templates.
 - Improved static inspection of Pickle calls, consecutive streams, PyTorch archives, NumPy object arrays, Keras configurations, HDF5 markers, ONNX references and Safetensors data types. Unsupported Strata and 7z inputs are marked unclear.
 - Added template and campaign indicators. Preserved snapshot filenames, checked additional template formats and included Ollama manifest findings across reports. Remote checks validate byte ranges and follow repository listing pages.

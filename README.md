@@ -56,9 +56,9 @@ JSON keeps schema version 2. Use `severity` and `coverage` for each file (`schwe
 ## What gets checked
 
 - **GGUF v2/v3** checks metadata, tensor dimensions and offsets, padding, gaps, appended data, chat templates, selected tokenizer inconsistencies and unusual data in weight blocks whose scale is zero. The size table covers 37 tensor types including PTQ1_0 (143). PQ2_0 (142) is a separate fork layout and is flagged as such.
-- **Safetensors** checks header bounds, data types, offsets and trailing data. **ONNX** inspects external file references in supported graph structures. **Keras and HDF5** checks look for risky configuration or code markers. HDF5 inspection is heuristic.
+- **Safetensors** checks header bounds, metadata, data types, offsets and trailing data. A null metadata map is treated as absent. **ONNX** checks external references in supported graphs and sparse tensor attributes, including paths relative to Hugging Face snapshots. **Keras and HDF5** checks look for risky configuration or code markers. HDF5 checks sample the first 4 MiB and last 1 MiB. Stored HDF5 weights inside ZIP files receive a leading sample of up to 4 MiB.
 - **Pickle, PyTorch, Joblib and NumPy** use static inspection, including consecutive Pickle streams, selected archive entries and object arrays. Numeric NumPy arrays receive a header check. Compressed ZIP entries require bounded decompression to verify their size. Inspected ZIP members must be stored or use DEFLATE. The scanner never reconstructs Python objects from Pickle data.
-- **Templates and runner files** include Hugging Face cache snapshots, model configs, additional templates, Ollama manifests, template layers and Modelfiles. Checks look for suspicious expressions, hidden instructions and known campaign indicators.
+- **Templates and runner files** include Hugging Face cache snapshots, model configs, additional templates, Ollama manifests, template layers and Modelfiles. Local checks can inspect Python text referenced by `auto_map` and one level of sibling imports. They read at most 32 modules and 512 KiB per module. Text in comments can also match.
 - **Host checks** look for known traces, startup entries, exposed Ollama bindings and selected MCP configurations. A match needs review. A runner setting alone does not prove infection.
 
 ## Limits and privacy
@@ -69,6 +69,10 @@ Local scans make no direct network requests. Installing or running through npm m
 
 Only `--hf` or the explicit Hugging Face action in the interface requests remote data. Remote checks use repository listings and selected content or byte ranges. They provide less coverage than local scans.
 
-Fast and standard scans normally budget 32 MiB and 64 MiB respectively per candidate reader. Deep mode still has format limits, including a default 256 MiB budget for zero-scale analysis. Deadlines are cooperative. Large, encrypted, damaged or unsupported inputs can remain unclear. Strata and 7z headers are recognized without parsing their contents. Sampling, static patterns and known hashes cannot exclude hidden behavior or subtle changes to model weights.
+Template checks are heuristic. The scanner compares original text and a normalized copy for command patterns. It can simplify some literal expressions but does not model runtime variables, filters or control flow. An OK result cannot guarantee that a rendered prompt is safe. A vocabulary warning may indicate missing inputs or outputs of a merge rule.
+
+ZIP and TAR checks select entries by name and share a limit of 4,096 entries and 256 MiB of member data. Individual reads are capped at 64 MiB or a smaller format limit. Nested ZIP inspection stops after three levels. Unsupported model members, damaged entries and exhausted budgets can leave a partial result. The scanner continues with readable siblings when possible. A detected alert still returns 1. Use `--strict` to return 2 for incomplete checks without an alert. Ordinary archive contents outside the selected formats are out of scope.
+
+Fast and standard scans normally budget 32 MiB and 64 MiB respectively per candidate reader. Deep mode still has format limits, including a default 256 MiB budget for zero-scale analysis. Deadlines are cooperative. Large, encrypted, damaged or unsupported inputs can remain unclear. Strata and 7z headers are recognized without parsing their contents. Core ML and TensorFlow Lite files identified by extension are unsupported. Sampling, static patterns and known hashes cannot exclude hidden behavior or subtle changes to model weights.
 
 [Changes in 2.2.0](CHANGELOG.md) · [German guided scan prompt](PROMPT_KI_AGENT_DE.md) · [MIT license](LICENSE)
