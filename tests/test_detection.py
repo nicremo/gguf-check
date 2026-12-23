@@ -186,3 +186,36 @@ class DetectionTests(OfflineCase):
         self.assertTrue(
             gc.analyze_template_text(text.replace("blocks", "trigger"), "test")[0]
         )
+
+    def test_external_weights_link_count(self) -> None:
+        import os
+
+        model = self.root / "sample.onnx"
+        gc._build_synthetic_onnx(str(model), "weights.bin")
+        weights = self.write("weights.bin", b"fixture")
+        self.assertEqual(self.scan("model.onnx", model.read_bytes())["status"], "OK")
+        os.link(weights, self.root / "second.bin")
+        result = self.scan("model.onnx", model.read_bytes())
+        self.assertIn("REF-001", [f["id"] for f in result["regeln"]])
+
+    def test_wallet_marker_needs_corroboration(self) -> None:
+        marker = gc.WALLET_MARKERS[0]
+        for extra in (b"", b"SoftwareClassesms-settingsShellOpencommand"):
+            path = self.write("sample.bin", marker + extra)
+            with gc.SafeFileReader(str(path)) as reader:
+                summary = gc.scan_binary_region(reader, 0, reader.size, "test")
+            self.assertEqual("ollie wallet marker" in summary.yara_hits, bool(extra))
+
+    def test_known_weight_symbols(self) -> None:
+        for module, name in (
+            ("collections", "OrderedDict"),
+            ("numpy", "dtype"),
+            ("torch._utils", "_rebuild_tensor_v2"),
+        ):
+            with self.subTest(module=module):
+                data = f"c{module}\n{name}\n)R.".encode()
+                self.assertEqual(self.scan("sample.pkl", data)["schweregrad"], "OK")
+                other = data.replace(module.encode(), b"fixture")
+                self.assertEqual(
+                    self.scan("sample.pkl", other)["schweregrad"], "UNKLAR"
+                )
