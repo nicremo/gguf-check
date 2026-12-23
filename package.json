@@ -25,7 +25,7 @@
   },
   "files": [
     "bin/",
-    "python/",
+    "python/gguf_check.py",
     "README.md",
     "CHANGELOG.md",
     "PROMPT_KI_AGENT_DE.md",
