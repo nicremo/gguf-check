@@ -16,10 +16,7 @@ class ScanMatrix(OfflineCase):
     def test_synthetic_files(self) -> None:
         cases = build_all_fixtures(str(self.root))
         for case in cases:
-            if (
-                case.case_id
-                not in "G01 G02 G03 G04 G05 G06 G07 G08 G09 G14 G15 G17 G26 T10 T11 P03 P05 P06 P08 P09 P13 P14 S03 M01 M02 M04 M05 M06 C01 C02 C03".split()
-            ):
+            if case.case_id in ("C04", "C05"):
                 continue
             with self.subTest(case=case.case_id):
                 if case.expected == "NONZERO_EXIT":

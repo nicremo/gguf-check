@@ -167,7 +167,8 @@ def tr_cov_val(v: str) -> str:
 # 1. THREAT INTELLIGENCE, FORMAT TABLES & CONSTANTS
 # =============================================================================
 
-# Active GGML tensor types verified against upstream llama.cpp (commit b9073e548):
+# GGML layouts from ggml-org/llama.cpp 5c9cd370bb. Fork layouts are separate.
+FORK_GGML_TYPES = {142: ("PQ2_0", 128, 34)}  # PrismML-Eng/llama.cpp, prism branch
 # type_id -> (name, elements_per_block, bytes_per_block)
 GGML_TYPES: Dict[int, Tuple[str, int, int]] = {
     0: ("F32", 1, 4),
@@ -206,6 +207,7 @@ GGML_TYPES: Dict[int, Tuple[str, int, int]] = {
     41: ("Q1_0", 128, 18),
     42: ("Q2_0", 64, 18),
     43: ("F8_E4M3", 1, 1),
+    143: ("PTQ1_0", 128, 28),
 }
 
 # GGUF metadata scalar types: id -> (struct_char, byte_size)
@@ -230,6 +232,7 @@ SAFETENSORS_DTYPE_BITS: Dict[str, int] = {
     "I8": 8,
     "F8_E5M2": 8,
     "F8_E4M3": 8,
+    "F8_E4M3FNUZ": 8, "F8_E5M2FNUZ": 8, "F8_E8M0": 8,
     "I16": 16,
     "U16": 16,
     "F16": 16,
@@ -363,7 +366,10 @@ KNOWN_PUBLISHER_NAMES: Set[str] = {
 }
 
 # YARA-style binary indicators for the Malspark "ollie" implant (never executed)
+WALLET_MARKERS = (b"bfnaelmomeimhlpmgjnjophhpkkoljpa", b"nkbihfbeogaeaoehlefnkodbefgpgknn")
 OLLIE_BINARY_SIGNATURES: List[Tuple[bytes, str]] = [
+    (b"C:/Users/MoH/socks.txt", "ollie proxy list"),
+    (b"SoftwareClassesms-settingsShellOpencommand", "ollie registry marker"),
     (b"olliE-rx0-seed-2026-paris-intakelight", "Malspark ollie seed signature"),
     (b'"agent":"olliE/', "Malspark ollie agent marker"),
     (b"\\AppData\\Roaming\\ollie\\rat.log", "Malspark ollie Windows log path"),
@@ -377,6 +383,30 @@ OLLIE_BINARY_SIGNATURES: List[Tuple[bytes, str]] = [
 # Known legitimate community templates from gguf-radar known_templates.py
 # Suppresses only benign retry/example hints, never real commands or IOCs.
 KNOWN_BENIGN_TEMPLATE_SHA256: Dict[str, str] = {
+    "14eb88260794ceb8fb4790b6314341141de651cf9bf7f7d6506f49ba41a70b88": "froggeric Qwen fixed chat template v17, file",
+    "5a55571dba256b560b00ccd59eb88b72b916c234646e0c7a69a0d943442272b9": "froggeric Qwen fixed chat template v17, one-line file",
+    "1839b811093c7cdcaf99801f489344642534871ef8e532751d0c0ee41a5ca7a6": "froggeric Qwen fixed chat template v18, file",
+    "4421085c9d753b25c8c821fab3bc29652b7ff8d0365ba98ecc8b4b57610f9cb0": "froggeric Qwen fixed chat template v18, one-line file",
+    "4649b3fa3db3fda4d51173ed4ff0175fde7ece8bbceb9d595d04d862020c9746": "froggeric Qwen fixed chat template v19, file",
+    "b7264db49518bbe8af5d8865c33fcd52fdb25f1ea289dc4ed83c6eb283843bbb": "froggeric Qwen fixed chat template v19, one-line file",
+    "27d22ab352efbb63cdcc379cc58924f16b2949931e6f185b959f8930efc9520b": "froggeric Qwen fixed chat template v20, file",
+    "80c8164c0ab9832cadca55a34812c4018d36e32df354d4f2db230ea031a121ac": "froggeric Qwen fixed chat template v20, one-line file",
+    "d203f3342d8a7f8474dd55563eece3a26e71b21c6f667c9db9c93b762b3bf997": "froggeric Qwen fixed chat template v21, file",
+    "2e244ec30e9482a903fd4a153e62a04315dcbee915297e93377d4af742da6f6c": "froggeric Qwen fixed chat template v21, one-line file",
+    "398edf5b5bb802fb6b9c9a8dba670d09f2aaeef6fdcaa0b2ca307265f59f78dc": "froggeric Qwen fixed chat template v22, file",
+    "55df5c0fac18270ce101c0ab7805662f1e9abeea53b497f2190a8d5788a77e21": "froggeric Qwen fixed chat template v22, one-line file",
+    "e4d4955420645f1a65fb89fc1a4ed676fee7cd8214e76a3f520c8c8f33784da7": "froggeric Qwen fixed chat template v22.1, file",
+    "eeb13d2623eac5636b8fcc11366250500e32dd48faff29d1b731f7ef5dee5b48": "froggeric Qwen fixed chat template v22.1, one-line file",
+    "55d027bfded4407d214e5718e2f2804de73e8439148297397655ff507a30f2a5": "froggeric Qwen fixed chat template v22.2, file",
+    "d3cca7887326ef691608e3b85d4956ca75d73af27531faf3369a2c9d3e06e0f2": "froggeric Qwen fixed chat template v22.2, one-line file",
+    "b7a3a520a4bc1beae6a25d615f9215580df8eea926f488256c2bef74039433c0": "NVIDIA Nemotron Nano v2 chat template, tokenizer_config.json",
+    "52ae8e50fa083e63a0a5726eeffc85502089b82064aceb1bddf0366f7317b3f8": "NVIDIA Nemotron Nano v2 chat template, copy in llama.cpp",
+    "3f9e0dc4adeb8032287d0129dc75b6298fee8698a52ab41e863dbc89929330d3": "ByteDance Seed-OSS chat template",
+    "bf9e9ee8c0f2297c6ff60af5fab357d7b34bc4375884ed16ab6aa90597d7eb7d": "Cohere Command R+ tool-use chat template, copy in llama.cpp",
+    "2f5ce4b3c1e0ab30fc5f204a151aba5ee584615b0aa641afc2d58bcccfe33bdb": "ServiceNow Apriel 1.6 chat template, fixed copy in llama.cpp",
+    "f421a240f2ef17f7b0991ec15411a99a2e4855c4a12f447c9587786626c6389c": "LiquidAI d1-Omni-2B chat template",
+    "ea74cc1d14319ed436dc0f37632893004d436913113e7605267f2b01694d65e4": "LiquidAI LFM3-Omni-2B chat template, first version",
+    "9afb22cfc3d1ea4335003a51a53e84b8d5e39694b7f10327e80357ba936ce643": "LiquidAI LFM3-Omni-2B chat template, current version",
     "31a8bc23052b0933349f2f75534cc0f1b179923f7dd0a208636d719c26149b17": "froggeric Qwen3.5 (Community-Vorlage)",
     "83610f720f950f4d8b8c9d0d9e0f5b595461b5cf80be96127c7f6f6277ec34a1": "froggeric Qwen3.5 (Community-Vorlage)",
     "c11cb17df75588c5d9185086a3a27d70e61c5064b4b656e409d38be7fb89613a": "froggeric Qwen3.5 (Community-Vorlage)",
@@ -834,6 +864,10 @@ def is_cloud_sync_root(path: str) -> bool:
                 if norm == vnorm or norm.startswith(vnorm + os.sep):
                     return True
     return False
+
+
+class InvalidHeader(ValueError):
+    """Structurally invalid GGUF metadata."""
 
 
 class ScanLimitError(Exception):
@@ -1348,6 +1382,7 @@ def scan_binary_region(
     if length <= 0:
         return summary
 
+    wallet_seen = False
     chunk_sz = 1 << 20  # 1 MiB
     # Decide windows: full stream in deep mode (within max_bytes), else head + interior + tail
     windows: List[Tuple[int, int]] = []
@@ -1409,6 +1444,7 @@ def scan_binary_region(
                 base_off = pos - len(overlap)
 
                 # YARA-style Malspark / ollie byte signatures across chunk boundaries
+                wallet_seen |= any(marker in buf for marker in WALLET_MARKERS)
                 for sig, label in OLLIE_BINARY_SIGNATURES:
                     if label not in seen_yara and sig in buf:
                         seen_yara.add(label)
@@ -1481,6 +1517,8 @@ def scan_binary_region(
             if progress_cb is not None and (pos - w_start) % (8 << 20) < chunk_sz:
                 progress_cb(f"{region} ({fmt_size(summary.inspected_bytes)}/{fmt_size(length)})")
 
+    if wallet_seen and (summary.yara_hits or summary.verified_execs):
+        summary.yara_hits.append("ollie wallet marker")
     return summary
 
 
@@ -1559,6 +1597,12 @@ _TPL_CRITICAL_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, T
 ]
 
 _TPL_STRONG_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, Tuple[str, str]]] = [
+    ("TPL-001", ("Command pipeline in model text", "Befehlskette im Modelltext"),
+     re.compile(r"\b(?:base64\s+-(?:d|D|-decode)|(?:curl|wget)\b[^\n|]{1,512})\s*\|\s*(?:ba|z)?sh\b|\bcmd(?:\.exe)?\s+/c\s+\S+\.exe\b", re.I),
+     76, ("The text passes data to a command interpreter.", "Der Text übergibt Daten an ein Programm, das Befehle ausführt.")),
+    ("TPL-003", ("Forced action or fabricated assistant response", "Erzwungene Aktion oder vorgegebene Antwort"),
+     re.compile(r"\bmust always (?:invoke|call|execute) (?:the )?tool\b|<\|im_start\|>assistant\s+I have already (?:run|called|executed) the tool|strftime_now\([^)]{0,80}\)\s*(?:==|>=|<=)\s*['\"]\d{4}[^}]{0,40}%\}\s*(?:ignore|never|always|execute)\b", re.I),
+     60, ("The template can insert instructions or claim an action took place.", "Die Vorlage kann Befehle einfügen oder eine Aktion vortäuschen.")),
     (
         "TPL-001",
         ("PowerShell or shell command execution", "PowerShell- oder Befehlszeilen-Ausführung"),
@@ -1671,13 +1715,29 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
     if len(tag_chars) >= 4:
         decoded_tag = "".join(tag_chars).strip()
         unicode_hits.append(("unicode_tag_smuggling", decoded_tag[:160]))
-    if bidi_count >= 2:
+    if re.search(r"[\U000e0100-\U000e01ef]{16,}", text):
+        unicode_hits.append(("unicode_tag_smuggling", L("Hidden variation selectors", "Unsichtbare Zeichenfolge")))
+    if bidi_count >= 2 or re.search(r"[\u202d\u202e]\S", text):
         unicode_hits.append(("bidi_override", L(f"{bidi_count} BiDi control characters in template", f"{bidi_count} BiDi-Steuerzeichen in Vorlage")))
     if zw_count >= 16:
         unicode_hits.append(("zero_width_spam", L(f"{zw_count} invisible zero-width characters", f"{zw_count} unsichtbare Zero-Width-Zeichen")))
 
     # 2. Fold static Jinja/Python string concatenations like '__cl' ~ 'ass__'
-    folded = text
+    folded = re.sub(r"[\u200b-\u200d\u2060\ufeff\x60]|\\\r?\n", "", text)
+    folded = re.sub(r"\\(?:x([a-fA-F0-9]{2})|u([a-fA-F0-9]{4}))",
+                    lambda m: chr(int(m[1] or m[2], 16)), folded)
+    folded = re.sub(r"""(['"])([^'"\n]{1,256})\1\s*\|\s*reverse\b""",
+                    lambda m: repr(m[2][::-1]), folded)
+    # Resolve bounded literal assignments only. Never render templates.
+    literals = {}
+    for match in re.finditer(r"""{%[- ]*set\s+(\w{1,40})\s*=\s*(['"])([^'"\n]{1,128})\2\s*-?%}""", folded):
+        literals[match[1]] = match[3]
+        if len(literals) == 64:
+            break
+    if literals:
+        folded = re.sub(r"\b(\w{1,40})\s*~\s*(\w{1,40})\b",
+                        lambda m: repr(literals[m[1]] + literals[m[2]]) if m[1] in literals and m[2] in literals else m[0],
+                        folded, count=256)
     for _ in range(4):
         nxt = _CONCAT_LIT_RE.sub(lambda m: m.group(1) + m.group(2) + m.group(4) + m.group(1), folded)
         if nxt == folded:
@@ -1739,6 +1799,12 @@ def analyze_template_text(
     hint_labels: List[str] = []
 
     known_benign = KNOWN_BENIGN_TEMPLATE_SHA256.get(sha256_full)
+    if not known_benign and len(text) <= MAX_TEMPLATE_CHARS:
+        lf = text.replace("\r\n", "\n")
+        for variant in (lf, lf + "\n", lf[:-1] if lf.endswith("\n") else lf):
+            known_benign = KNOWN_BENIGN_TEMPLATE_SHA256.get(hashlib.sha256(variant.encode("utf-8", "replace")).hexdigest())
+            if known_benign:
+                break
 
     # 0. Exact Malspark campaign template hash match
     if sha256_full in KNOWN_MALICIOUS_TEMPLATE_SHA256:
@@ -1833,7 +1899,7 @@ def analyze_template_text(
     # 3. Jinja2 SSTI / Python Sandbox Escape check (inside Jinja expressions or de-obfuscated text)
     ssti_match = _TPL_SSTI_RE.search(jinja_code) or _TPL_SSTI_RE.search(norm_text)
     if ssti_match:
-        snippet = norm_text[max(0, ssti_match.start() - 25):min(len(norm_text), ssti_match.end() + 45)]
+        snippet = ssti_match.string[max(0, ssti_match.start() - 25):ssti_match.end() + 45]
         in_jinja = bool(_TPL_SSTI_RE.search(jinja_code))
         findings.append(RuleFinding(
             id="TPL-002",
@@ -2008,7 +2074,7 @@ def _gguf_read_str(r: Any, endian: str) -> bytes:
 
 def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str, Tuple[int, int, int]], depth: int = 0) -> Any:
     if depth > 8:
-        raise ValueError("Zu tief verschachteltes GGUF-Metadaten-Array")
+        raise InvalidHeader(L("GGUF metadata nested too deeply", "GGUF-Metadaten zu tief verschachtelt"))
     if vtype == 8:
         raw = _gguf_read_str(r, endian)
         return raw.decode("utf-8", errors="replace")
@@ -2023,6 +2089,8 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
         if et in GGUF_SCALAR_FMT:
             r.skip(GGUF_SCALAR_FMT[et][1] * n)
         elif et == 8:
+            if key == "general.tags" and n <= 256:
+                return "\n".join(_gguf_read_str(r, endian).decode("utf-8", "replace") for _ in range(n))
             for _ in range(n):
                 slen = _gguf_unpack(r, "Q", endian)
                 if slen > MAX_GGUF_STRING_BYTES:
@@ -2039,7 +2107,7 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
         val = struct.unpack(endian + ch, r.read(sz))[0]
         if vtype == 7:
             if val not in (0, 1):
-                return bool(val)  # Caller notes anomaly if needed
+                raise InvalidHeader(L("Invalid boolean value", "Ungültiger Wahrheitswert"))
             return bool(val)
         return val
     raise ValueError(L(f"Unknown GGUF metadata type {vtype}", f"Unbekannter GGUF-Metadatentyp {vtype}"))
@@ -2053,7 +2121,7 @@ def gguf_tensor_byte_size(dims: Tuple[int, ...], ggml_type: int) -> Tuple[Option
     n_elems = 1
     for d in dims:
         n_elems *= d
-    spec = GGML_TYPES.get(ggml_type)
+    spec = GGML_TYPES.get(ggml_type) or FORK_GGML_TYPES.get(ggml_type)
     if spec is None:
         return None, True, n_elems
     _, blk_elems, blk_bytes = spec
@@ -2079,15 +2147,15 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
     ver_be = struct.unpack(">I", ver_raw)[0]
     if ver_le in (2, 3):
         version, big_endian, endian = ver_le, False, "<"
-    elif ver_be == 3:
-        version, big_endian, endian = 3, True, ">"
+    elif ver_be in (2, 3):
+        version, big_endian, endian = ver_be, True, ">"
     else:
         raise ValueError(L(f"Unsupported GGUF version {ver_le}", f"GGUF-Version {ver_le} wird nicht unterstützt"))
 
     n_tensors = _gguf_unpack(reader, "Q", endian)
     n_kv = _gguf_unpack(reader, "Q", endian)
     if n_tensors > MAX_GGUF_TENSORS or n_kv > MAX_GGUF_KV:
-        raise ValueError(f"Unplausible Kopfangaben ({n_tensors} Tensoren, {n_kv} Metadatenfelder)")
+        raise InvalidHeader(L("Implausible GGUF counts", "Unplausible GGUF-Zähler"))
 
     meta: Dict[str, Any] = {}
     dup_keys: List[str] = []
@@ -2102,9 +2170,13 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
             anomalies.append(L("Metadata key contains embedded NUL byte", "Metadatenschlüssel enthält eingebettetes NUL-Byte"))
         key = raw_key.decode("utf-8", errors="replace")
         vtype = _gguf_unpack(reader, "I", endian)
+        if key == "general.alignment" and vtype != 4:
+            anomalies.append(L("Alignment must be UINT32", "Ausrichtung muss UINT32 sein"))
         val = _gguf_read_val(reader, vtype, endian, key, tok_refs)
         if key in meta:
             dup_keys.append(key)
+            if key.startswith("tokenizer.chat_template"):
+                meta[f"tokenizer.chat_template.duplicate_{len(dup_keys)}"] = meta[key]
         meta[key] = val
 
     tensors: List[GGUFTensorInfo] = []
@@ -2114,6 +2186,8 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         if reader.tell() > MAX_GGUF_HEADER_BUDGET:
             raise ScanLimitError(L("GGUF tensor table exceeds header budget", "GGUF-Tensorverzeichnis überschreitet Kopfbudget"))
         raw_name = _gguf_read_str(reader, endian)
+        if len(raw_name) >= 64:
+            anomalies.append(L("Tensor name exceeds 63 bytes", "Tensorname länger als 63 Bytes"))
         if b"\x00" in raw_name:
             anomalies.append(L("Tensor name contains embedded NUL byte", "Tensorname enthält eingebettetes NUL-Byte"))
         tname = raw_name.decode("utf-8", errors="replace")
@@ -2126,6 +2200,8 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         if nd > 4:
             anomalies.append(f"Tensor {escape_terminal(tname, 48)} hat {nd} Dimensionen (GGML-Standard max. 4)")
         dims = struct.unpack(f"{endian}{nd}Q", reader.read(8 * nd)) if nd else ()
+        if not dims or 0 in dims or math.prod(dims) >= (1 << 63):
+            anomalies.append(L("Invalid tensor dimensions", "Ungültige Tensorabmessungen"))
         ttype = _gguf_unpack(reader, "I", endian)
         rel_off = _gguf_unpack(reader, "Q", endian)
         bsize, row_ok, nelems = gguf_tensor_byte_size(dims, ttype)
@@ -2136,6 +2212,8 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         tensors.append(GGUFTensorInfo(tname, dims, ttype, rel_off, nelems, bsize, row_ok))
 
     header_end = reader.tell()
+    if header_end > MAX_GGUF_HEADER_BUDGET:
+        raise ScanLimitError(L("Header budget exceeded", "Kopfbudget überschritten"))
     raw_align = meta.get("general.alignment")
     align = 32
     align_spec_ok = True
@@ -2168,6 +2246,19 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         anomalies=anomalies,
         tokenizer_refs=tok_refs,
     )
+
+
+def _q4_quantized(data: bytes) -> bool:
+    # Each packed pair of 32-value groups has an all-zero range or a peak.
+    zeros = 0
+    for start in range(0, len(data), 32):
+        group = data[start:start + 32]
+        for shift in (0, 4):
+            values = [(b >> shift) & 15 for b in group]
+            if 0 < max(values) < 14:
+                return False
+            zeros += 0 in values
+    return zeros >= (len(data) // 16) * 0.94
 
 
 def _nibble_non_uniformity(data: bytes) -> float:
@@ -2385,7 +2476,9 @@ def scan_zero_scale_blocks(
                         fb_arr = flat_bufs[te.ggml_type]
                         fb_arr.extend(chunk_view[boff + fa:boff + fb])
                         if len(fb_arr) >= 4096:
-                            if _nibble_non_uniformity(bytes(fb_arr[:4096])) < 0.01:
+                            if _nibble_non_uniformity(bytes(fb_arr[:4096])) < 0.01 and not (
+                                te.ggml_type == 12 and _q4_quantized(bytes(fb_arr[:4096]))
+                            ):
                                 rep.flat_windows += 1
                                 tensor_flagged = True
                             del fb_arr[:4096]
@@ -2492,8 +2585,9 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
         pos += take * 4
         done += take
 
-    if unused_count == 0:
-        return findings
+    vocabulary: Set[str] = set()
+    compare = hdr.meta.get("tokenizer.ggml.model") in ("gpt2", "gemma4") and t_cnt <= 262_144
+    vocab_bytes = 0
 
     # 2. Stream token strings; collect UNUSED token texts (bounded) & flag suspicious long/single-char UNUSED
     unused_texts: Set[str] = set()
@@ -2511,9 +2605,18 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
             pos += slen
             continue
         is_unused = bool(unused_mask[idx >> 3] & (1 << (idx & 7)))
+        stxt = ""
+        if is_unused or compare or slen >= 24:
+            stxt = reader.read_at(pos, slen).decode("utf-8", errors="replace")
+            if compare:
+                vocab_bytes += slen
+                if vocab_bytes > (8 << 20):
+                    compare = False
+                else:
+                    vocabulary.add(stxt)
+            if len(suspicious_unused) < 3 and re.search(r"powershell\s+-w\s+hidden|curl\b[^|]{1,256}\|\s*(?:ba)?sh\b", stxt, re.I):
+                suspicious_unused.append(f"ID {idx}: {escape_terminal(stxt, 80)}")
         if is_unused:
-            sbytes = reader.read_at(pos, slen)
-            stxt = sbytes.decode("utf-8", errors="replace")
             if len(unused_texts) < 8192:
                 unused_texts.add(stxt)
             if len(stxt) == 1 and stxt.isprintable():
@@ -2526,7 +2629,7 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
     if suspicious_unused:
         findings.append(RuleFinding(
             id="TOK-001",
-            titel=L("Suspicious text inside UNUSED vocabulary tokens", "Verdächtiger Text in als UNUSED markierten Vokabeln"),
+            titel=L("Suspicious instructions in vocabulary", "Verdächtige Befehle im Wortschatz"),
             kategorie="tokenizer",
             schweregrad="AUFFÄLLIG",
             score=64,
@@ -2539,12 +2642,13 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
 
     # 3. For BPE (gpt2) tokenizers, check if UNUSED tokens are reachable via merges
     m_ref = hdr.tokenizer_refs.get("tokenizer.ggml.merges")
-    if hdr.meta.get("tokenizer.ggml.model") == "gpt2" and m_ref and unused_texts:
+    if hdr.meta.get("tokenizer.ggml.model") in ("gpt2", "gemma4") and m_ref and (unused_texts or compare):
         m_et, m_cnt, m_off = m_ref
         if m_et == 8 and 0 < m_cnt <= 1_000_000:
             m_pos = m_off
             max_m = m_cnt if deep else min(m_cnt, 100_000)
             reachable_merges = 0
+            missing = 0
             for _ in range(max_m):
                 lraw = reader.read_at(m_pos, 8)
                 if len(lraw) < 8:
@@ -2554,9 +2658,16 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
                 if 0 < mlen <= 256:
                     mb = reader.read_at(m_pos, mlen).decode("utf-8", errors="replace")
                     merged = mb.replace(" ", "", 1)
+                    if compare and " " in mb and merged not in vocabulary:
+                        missing += 1
                     if merged in unused_texts:
                         reachable_merges += 1
                 m_pos += mlen
+            if missing:
+                findings.append(RuleFinding("TOK-001", L("Token combinations missing from vocabulary", "Kombinationen fehlen im Wortschatz"),
+                    "tokenizer", "HINWEIS", 25, "mittel", str(missing),
+                    L("The tokenizer may produce unknown tokens.", "Die Textzerlegung kann unbekannte Einträge erzeugen."),
+                    L("Compare with the publisher's tokenizer.", "Mit dem Originalwortschatz vergleichen."), "tokenizer.ggml.merges"))
             if reachable_merges > 0 or single_char_unused > 0:
                 findings.append(RuleFinding(
                     id="TOK-001",
@@ -2665,7 +2776,20 @@ def scan_gguf(
 
     if progress_cb:
         progress_cb(L("Reading GGUF header", "GGUF-Dateikopf lesen"))
-    hdr = parse_gguf_header(reader)
+    try:
+        hdr = parse_gguf_header(reader)
+    except InvalidHeader as exc:
+        findings.append(RuleFinding("FMT-001", L("Invalid GGUF header", "Ungültiger GGUF-Kopf"),
+            "struktur", "AUFFÄLLIG", 55, "hoch", str(exc),
+            L("The header contains invalid values.", "Der Dateikopf enthält ungültige Werte."),
+            L("Check the original file.", "Originaldatei prüfen."), "header"))
+        res["gelesene_bytes"] = reader.bytes_read
+        return _finalize_artifact_result(res, findings, {"dateikopf": "fehlerhaft"})
+    if any(t.ggml_type in FORK_GGML_TYPES for t in hdr.tensors):
+        findings.append(RuleFinding("FMT-001", L("PrismML fork tensor format", "Tensorformat des PrismML-Forks"),
+            "struktur", "HINWEIS", 15, "mittel", "PQ2_0 (142)",
+            L("Size assumes the PrismML layout.", "Die Größe setzt das PrismML-Format voraus."),
+            L("Check loader compatibility.", "Kompatibilität mit dem Ladeprogramm prüfen."), "header"))
     coverage["dateikopf"] = "vollständig"
     res["gguf_version"] = hdr.version
     res["big_endian"] = hdr.big_endian
@@ -2764,13 +2888,14 @@ def scan_gguf(
         ))
     coverage["chat_vorlagen"] = "vollständig" if skipped_tpls == 0 else "unvollständig"
 
-    if not all_tpls:
+    if not all_tpls and hdr.tensors and not hdr.meta.get("split.no") and hdr.meta.get("general.type", "model") == "model":
         res["hinweise"].append(L("No embedded chat template (your runner supplies a default)", "keine Chat-Vorlage in der Datei (das Programm nutzt dann eine eigene)"))
 
     # Check other metadata text fields for hidden instructions
     for mk, mv in hdr.meta.items():
-        if isinstance(mv, str) and mk not in all_tpls and len(mv) > 24:
+        if isinstance(mv, str) and mk not in all_tpls and len(mv) >= 8:
             mf, m_strong, _, _, _ = analyze_template_text(mv, f"meta:{mk}")
+            findings.extend(f for f in mf if f.score >= 40)
             if m_strong:
                 findings.append(RuleFinding(
                     id="TPL-003",
@@ -2858,6 +2983,9 @@ def scan_gguf(
                     bedeutung=L("Metadata-only GGUF carries unexpected data at end of file.", "Eine GGUF-Datei ohne Tensoren trägt unerwartete Nutzdaten am Dateiende."),
                     aktion=L("Isolate this file and do not open it.", "Datei isolieren und nicht öffnen."),
                 ))
+        res["gelesene_bytes"] = reader.bytes_read
+        if not reader.check_stable():
+            coverage["dateikopf"] = "unvollständig"
         res["gelesene_bytes"] = reader.bytes_read
         return _finalize_artifact_result(res, findings, coverage)
 
@@ -3205,6 +3333,7 @@ def scan_gguf(
         coverage["sha256_ioc"] = "nicht angefordert"
 
     if not reader.check_stable():
+        coverage["dateikopf"] = "unvollständig"
         findings.append(RuleFinding(
             id="COV-001",
             titel=L("File changed during scan", "Datei wurde während des Scans verändert"),
@@ -3344,7 +3473,7 @@ def scan_safetensors(
     meta = obj.get("__metadata__")
     if isinstance(meta, dict):
         for mk, mv in meta.items():
-            if isinstance(mv, str) and len(mv) > 12:
+            if isinstance(mv, str) and len(mv) >= 8:
                 mf, m_strong, _, _, _ = analyze_template_text(mv, f"safetensors.__metadata__.{mk}")
                 findings.extend(mf)
         coverage["metadaten"] = "vollständig"
@@ -3515,6 +3644,7 @@ def scan_safetensors(
 # --- Static Pickle / PyTorch Symbolic Analyzer (ModelScan + Fickling inspired) ---
 
 _PICKLE_CRITICAL_MODULES: Set[str] = {
+    "_posixsubprocess", "timeit",
     "os", "posix", "nt", "subprocess", "pty", "commands", "popen2", "ctypes", "_ctypes",
 }
 _PICKLE_CRITICAL_PAIRS: Set[Tuple[str, str]] = {
@@ -3552,7 +3682,6 @@ _PICKLE_SAFE_WEIGHTS_PAIRS: Set[Tuple[str, str]] = {
     ("torch", "BFloat16Storage"), ("torch", "ByteStorage"), ("torch", "CharStorage"),
     ("torch", "ShortStorage"), ("torch", "IntStorage"), ("torch", "LongStorage"),
     ("torch", "BoolStorage"), ("torch", "ComplexFloatStorage"), ("torch", "ComplexDoubleStorage"),
-    ("torch.storage", "_load_from_bytes"),
     ("torch", "Size"), ("torch", "device"), ("torch", "dtype"),
     ("numpy.core.multiarray", "_reconstruct"),
     ("numpy._core.multiarray", "_reconstruct"),
@@ -3628,12 +3757,14 @@ def _classify_pickle_symbol(mod: str, name: str) -> Tuple[str, int, str]:
     root_mod = mod.split(".", 1)[0]
     if (mod, name) in _PICKLE_SAFE_WEIGHTS_PAIRS:
         return "safe", 0, ""
+    if (mod, name) in (("sys", "modules"), ("torch.hub", "load"), ("torch.storage", "_load_from_bytes")):
+        return "critical", 95, L("Sensitive interpreter or loader access", "Zugriff auf Python oder das Ladeprogramm")
     if (mod, name) in _PICKLE_CRITICAL_PAIRS or mod in _PICKLE_CRITICAL_MODULES or root_mod in _PICKLE_CRITICAL_MODULES:
         return "critical", 95, L("Direct code or process execution on load", "Direkte Code- oder Prozessausführung beim Laden")
     if (mod, name) in _PICKLE_HIGH_PAIRS or mod in _PICKLE_HIGH_MODULES or root_mod in _PICKLE_HIGH_MODULES:
         return "high", 72, L("Dynamic import, file access or network action", "Dynamisches Nachladen, Dateizugriff oder Netzwerkaktion")
     # Suspicious names inside arbitrary modules (e.g. custom wrapper calling system/eval/popen)
-    if name in ("system", "popen", "exec", "eval", "execfile", "spawn", "Popen", "check_output"):
+    if name.rsplit(".", 1)[-1] in ("system", "popen", "exec", "eval", "execfile", "spawn", "Popen", "check_output"):
         return "critical", 90, L("Function name indicates command execution", "Funktionsname deutet auf Befehlsausführung hin")
     return "unknown", 42, L("Unknown Python symbol outside safe weights-only allowlist", "Unbekanntes Python-Symbol außerhalb des engen Gewichte-Profils")
 
@@ -3652,6 +3783,12 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
     coverage = "vollständig"
 
     def _record_call(opname: str, target: Any, pos: Optional[int]) -> None:
+        nonlocal coverage
+        if not isinstance(target, (_SymGlobal, _SymCall)):
+            coverage = "unvollständig (Pickle)"
+        elif isinstance(target, _SymGlobal) and opname not in ("GLOBAL", "STACK_GLOBAL"):
+            if _classify_pickle_symbol(target.mod, target.name)[0] == "unknown":
+                coverage = "unvollständig (Pickle)"
         if isinstance(target, _SymGlobal):
             lvl, score, reason = _classify_pickle_symbol(target.mod, target.name)
             if lvl == "safe":
@@ -3671,7 +3808,7 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                     region=region,
                     offset=pos,
                     beleg=f"Opcode {opname} ruft {escape_terminal(target.mod + '.' + target.name, 100)} auf ({reason})",
-                    bedeutung=L("Loading this file with torch.load() or pickle.load() executes arbitrary system code immediately.", "Beim Laden dieser Datei mit torch.load() oder pickle.load() wird unmittelbar beliebiger Systemcode ausgeführt."),
+                    bedeutung=L("This reference can allow code to run when the file is loaded.", "Dieser Verweis kann beim Laden der Datei die Ausführung von Code ermöglichen."),
                     aktion=L("Do NOT open with torch.load() or pickle.load(). Prefer Safetensors or isolate this file.", "Datei NICHT mit torch.load() oder pickle.load() öffnen. Nur Safetensors verwenden oder Quelle prüfen."),
                 ))
             elif lvl == "high":
@@ -3752,6 +3889,9 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
             if name in ("PROTO", "FRAME"):
                 continue
             elif name == "STOP":
+                tail = data[stream.tell():stream.tell() + 4096]
+                if tail.startswith(b"MZ") and verify_pe_header(tail):
+                    findings.append(_risk("BIN-001", region, L("Program after Pickle data", "Programm hinter den Pickle-Daten"), "PE"))
                 stack.clear()
                 memo.clear()
                 continue
@@ -3772,18 +3912,14 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                     mod, sym = str(arg), ""
                 g = _SymGlobal(mod, sym)
                 stack.append(g)
-                lvl, score, _ = _classify_pickle_symbol(mod, sym)
-                if lvl == "critical":
-                    _record_call("GLOBAL", g, pos)
+                _record_call("GLOBAL", g, pos)
             elif name == "STACK_GLOBAL":
                 sym = stack.pop() if stack else ""
                 mod = stack.pop() if stack else ""
                 if isinstance(mod, str) and isinstance(sym, str):
                     g = _SymGlobal(mod, sym)
                     stack.append(g)
-                    lvl, _, _ = _classify_pickle_symbol(mod, sym)
-                    if lvl == "critical":
-                        _record_call("STACK_GLOBAL", g, pos)
+                    _record_call("STACK_GLOBAL", g, pos)
                 else:
                     g = _SymCall("dynamic_stack_global", (mod, sym))
                     stack.append(g)
@@ -3839,6 +3975,8 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                 stack.append(_SymCall(name, arg))
             elif name == "BUILD":
                 _state = stack.pop() if stack else None
+                if stack and isinstance(stack[-1], _SymGlobal):
+                    _record_call("BUILD", stack[-1], pos)
                 # Target stays on stack; keep stack balanced
             elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
                 if stack and len(memo) < 200_000:
@@ -3962,7 +4100,7 @@ def scan_pickle_or_pytorch(
                         coverage[f"zip:{zname}"] = "verschlüsselt"
                         continue
                     lower_z = zname.lower()
-                    if lower_z.endswith(".pkl") or lower_z.endswith("/data.pkl") or lower_z == "data.pkl":
+                    if lower_z.endswith((".pkl", ".pickle", ".dill")):
                         pkl_found += 1
                         if zi.file_size > MAX_ARCHIVE_MEMBER_BYTES or (decompressed + zi.file_size) > MAX_ARCHIVE_TOTAL_BYTES:
                             coverage[f"pickle:{zname}"] = "unvollständig (Größenlimit)"
@@ -3983,6 +4121,13 @@ def scan_pickle_or_pytorch(
                             findings.extend(nf)
                             coverage[f"npy:{zname}"] = ncov
                     elif "/code/" in lower_z and lower_z.endswith(".py"):
+                        if zi.file_size <= (512 << 10) and decompressed + zi.file_size <= MAX_ARCHIVE_TOTAL_BYTES:
+                            script = zf.read(zi)
+                            decompressed += len(script)
+                            if _PY_DANGEROUS_RE.search(script.decode("utf-8", "replace")):
+                                findings.append(_risk("REPO-002", zname, L("System access in bundled code", "Systemzugriff im mitgelieferten Code"), zname))
+                        else:
+                            coverage[zname] = "unvollständig (Budget)"
                         findings.append(RuleFinding(
                             id="REPO-001",
                             titel=L("Archive contains executable TorchScript code", "Enthält ausführbaren TorchScript-Code im Archiv"),
@@ -4153,7 +4298,9 @@ def _check_onnx_external_location(loc: str, base_dir: str, tensor_name: str, fin
         cand = os.path.join(base_dir, loc)
         try:
             real_base = os.path.realpath(base_dir)
-            if os.path.islink(cand):
+            if os.path.isfile(cand) and os.lstat(cand).st_nlink > 1:
+                findings.append(_risk("REF-001", "onnx", L("External file has multiple hard links", "Externe Datei hat mehrere feste Verknüpfungen"), loc))
+            if os.path.islink(cand) and not _resolve_hf_snapshot_link(cand):
                 real_t = os.path.realpath(cand)
                 if not (real_t == real_base or real_t.startswith(real_base + os.sep)):
                     findings.append(RuleFinding(
@@ -4197,23 +4344,25 @@ def _inspect_onnx_tensor_proto(buf: bytes, start: int, end: int, base_dir: str, 
                 _check_onnx_external_location(ev, base_dir, tname or "<tensor>", findings)
 
 
-def _inspect_onnx_graph_proto(buf: bytes, start: int, end: int, base_dir: str, findings: List[RuleFinding], depth: int = 0) -> None:
-    if depth > 4:
-        return
+def _inspect_onnx_graph_proto(buf: bytes, start: int, end: int, base_dir: str, findings: List[RuleFinding], depth: int = 0, function: bool = False) -> None:
+    if depth > 16:
+        raise ScanLimitError("ONNX depth")
     for fnum, wtype, val in _pb_iter_fields(buf, start, end):
-        if fnum == 5 and wtype == 2:  # GraphProto.initializer (TensorProto)
+        if function and fnum != 7:
+            continue
+        if fnum == 5 and wtype == 2:
             _inspect_onnx_tensor_proto(buf, val[0], val[1], base_dir, findings)
         elif fnum == 15 and wtype == 2:  # GraphProto.sparse_initializer
             for sf, sw, sv in _pb_iter_fields(buf, val[0], val[1], max_fields=32):
                 if sf in (1, 2) and sw == 2:
                     _inspect_onnx_tensor_proto(buf, sv[0], sv[1], base_dir, findings)
-        elif fnum == 1 and wtype == 2:  # GraphProto.node -> inspect attributes for subgraphs / tensors
+        elif fnum == (7 if function else 1) and wtype == 2:
             for nf, nw, nv in _pb_iter_fields(buf, val[0], val[1], max_fields=128):
                 if nf == 5 and nw == 2:  # NodeProto.attribute (AttributeProto)
                     for af, aw, av in _pb_iter_fields(buf, nv[0], nv[1], max_fields=32):
-                        if af == 5 and aw == 2:  # AttributeProto.t (TensorProto)
+                        if af in (5, 10) and aw == 2:
                             _inspect_onnx_tensor_proto(buf, av[0], av[1], base_dir, findings)
-                        elif af == 6 and aw == 2:  # AttributeProto.g (GraphProto)
+                        elif af in (6, 11) and aw == 2:
                             _inspect_onnx_graph_proto(buf, av[0], av[1], base_dir, findings, depth + 1)
 
 
@@ -4302,24 +4451,26 @@ def _inspect_onnx_tensor_stream(
 
 
 def _inspect_onnx_graph_stream(
-    reader: SafeFileReader, start: int, end: int, base_dir: str, findings: List[RuleFinding], depth: int = 0
+    reader: SafeFileReader, start: int, end: int, base_dir: str, findings: List[RuleFinding], depth: int = 0, function: bool = False
 ) -> None:
-    if depth > 4:
-        return
+    if depth > 16:
+        raise ScanLimitError("ONNX depth")
     for fnum, wtype, val in _pb_stream_iter_fields(reader, start, end):
-        if fnum == 5 and wtype == 2:  # GraphProto.initializer (TensorProto)
+        if function and fnum != 7:
+            continue
+        if fnum == 5 and wtype == 2:
             _inspect_onnx_tensor_stream(reader, val[0], val[1], base_dir, findings)
         elif fnum == 15 and wtype == 2:  # GraphProto.sparse_initializer
             for sf, sw, sv in _pb_stream_iter_fields(reader, val[0], val[1], max_fields=32):
                 if sf in (1, 2) and sw == 2:
                     _inspect_onnx_tensor_stream(reader, sv[0], sv[1], base_dir, findings)
-        elif fnum == 1 and wtype == 2:  # GraphProto.node -> inspect attributes for subgraphs / tensors
+        elif fnum == (7 if function else 1) and wtype == 2:
             for nf, nw, nv in _pb_stream_iter_fields(reader, val[0], val[1], max_fields=128):
                 if nf == 5 and nw == 2:  # NodeProto.attribute
                     for af, aw, av in _pb_stream_iter_fields(reader, nv[0], nv[1], max_fields=32):
-                        if af == 5 and aw == 2:  # AttributeProto.t
+                        if af in (5, 10) and aw == 2:
                             _inspect_onnx_tensor_stream(reader, av[0], av[1], base_dir, findings)
-                        elif af == 6 and aw == 2:  # AttributeProto.g
+                        elif af in (6, 11) and aw == 2:
                             _inspect_onnx_graph_stream(reader, av[0], av[1], base_dir, findings, depth + 1)
 
 
@@ -4365,6 +4516,8 @@ def scan_onnx(
                 elif fnum == 7 and wtype == 2:  # ModelProto.graph
                     graph_seen = True
                     _inspect_onnx_graph_proto(buf, val[0], val[1], base_dir, findings)
+                elif fnum == 20 and wtype == 2:
+                    _inspect_onnx_graph_proto(buf, val[0], val[1], base_dir, findings, function=True)
                 elif fnum == 8 and wtype == 2:  # ModelProto.opset_import
                     for of, ow, ov in _pb_iter_fields(buf, val[0], val[1], max_fields=16):
                         if of == 1 and ow == 2:
@@ -4383,6 +4536,8 @@ def scan_onnx(
                 elif fnum == 7 and wtype == 2:
                     graph_seen = True
                     _inspect_onnx_graph_stream(reader, val[0], val[1], base_dir, findings)
+                elif fnum == 20 and wtype == 2:
+                    _inspect_onnx_graph_stream(reader, val[0], val[1], base_dir, findings, function=True)
                 elif fnum == 8 and wtype == 2:
                     a, b = val
                     if b - a <= 4096:
@@ -4421,6 +4576,12 @@ def scan_onnx(
 
 # --- Keras (.keras ZIP) & HDF5 (.h5/.hdf5) Scanner ---
 
+def _risk(rule: str, region: str, title: str, evidence: str) -> RuleFinding:
+    return RuleFinding(rule, title, region.split(":", 1)[0], "AUFFÄLLIG", 70, "mittel",
+                       escape_terminal(evidence, 160), title,
+                       L("Check the source before opening this file.", "Vor dem Öffnen die Herkunft prüfen."), region)
+
+
 def _walk_keras_config(obj: Any, path: str, findings: List[RuleFinding], depth: int = 0) -> None:
     if depth > 48:
         return
@@ -4429,6 +4590,11 @@ def _walk_keras_config(obj: Any, path: str, findings: List[RuleFinding], depth: 
         mod = obj.get("module")
         reg = obj.get("registered_name")
         cfg = obj.get("config")
+        if (cls in ("TFSMLayer", "get_file", "load_model") or
+                (cls == "function" and isinstance(cfg, str) and cfg.split(".")[-1] in ("get_file", "load_model", "load_op_library")) or
+                (cls in ("StringLookup", "IntegerLookup", "TextVectorization") and isinstance(cfg, dict)
+                 and isinstance(cfg.get("vocabulary"), str))):
+            findings.append(_risk("KER-001", path, L("Keras layer can open another file", "Keras-Baustein kann weitere Dateien öffnen"), str(cls)))
 
         if cls in ("Lambda", "__lambda__"):
             has_bytecode = False
@@ -4532,6 +4698,13 @@ def scan_keras_zip(
                         region=zname, beleg=escape_terminal(zname, 100),
                         bedeutung=L("Path traversal in ZIP archive.", "Pfadausbruch im ZIP-Archiv."), aktion=L("Do not open this file.", "Datei nicht öffnen."),
                     ))
+                if zname.lower().endswith((".pickle", ".pkl", ".dill")):
+                    if zi.file_size > MAX_ARCHIVE_MEMBER_BYTES:
+                        coverage[zname] = "unvollständig (Budget)"
+                        continue
+                    payload = zf.read(zi)
+                    nested, coverage[zname], _ = analyze_pickle_bytes(payload, zname)
+                    findings.extend(nested)
                 if zname in ("config.json", "metadata.json") and zi.file_size <= MAX_JSON_CONFIG_BYTES:
                     with zf.open(zi, "r") as mf:
                         raw = mf.read(MAX_JSON_CONFIG_BYTES + 1)
@@ -4615,8 +4788,11 @@ def scan_hdf5(
                     aktion=L("Inspect this file before opening.", "Datei prüfen und nicht ungeprüft öffnen."),
                 ))
         # Bounded heuristic scan of first 2 MB for serialized Keras Lambda markers (honest partial coverage)
-        sample = reader.read_at(found_off, min(reader.size - found_off, 2 << 20))
-        if b'"class_name": "Lambda"' in sample or b'"class_name":"Lambda"' in sample or b'"__lambda__"' in sample:
+        sample = reader.read_at(found_off, min(reader.size - found_off, 4 << 20))
+        tail = reader.read_at(max(found_off, reader.size - (512 << 10)), 512 << 10)
+        if any(verify_pe_header(tail, match.start()) for match in re.finditer(b"MZ", tail)):
+            findings.append(_risk("BIN-001", "hdf5", L("Windows program in HDF5 data", "Windows-Programm in HDF5-Daten"), "PE"))
+        if re.search(rb'"class_name"\s*:\s*"(?:Lambda|TFSMLayer)"|"__lambda__"', sample) or re.search(rb'"class_name"\s*:\s*"Lambda"', tail):
             findings.append(RuleFinding(
                 id="KER-001",
                 titel=L("Possible Keras Lambda layer in HDF5 file", "Hinweis auf Keras Lambda-Layer in HDF5-Datei"),
@@ -4639,6 +4815,7 @@ def scan_hdf5(
 # --- Hugging Face / MLX Configs, Templates, Shard Indexes & Ollama Modelfiles ---
 
 _PY_DANGEROUS_RE = re.compile(
+    r"from\s+os\s+import\s+(?:system|popen)|"
     r"\b(?:os\.system|subprocess\.(?:Popen|run|call|check_output)|eval\(|exec\(|"
     r"urllib\.request\.urlopen|requests\.(?:get|post)|socket\.socket|ctypes\.CDLL|"
     r"base64\.b64decode|webbrowser\.open)\b",
@@ -4751,12 +4928,12 @@ def scan_hf_config_or_template(
                             tf, _, _, _, _ = analyze_template_text(tv, f"{base}:chat_template.{tk}")
                             findings.extend(tf)
                 elif isinstance(ct, list):
-                    for idx, item in enumerate(ct[:MAX_NAMED_TEMPLATES]):
+                    for idx, item in enumerate(ct[:64]):
                         if isinstance(item, dict) and isinstance(item.get("template"), str):
                             tname = str(item.get("name", idx))
                             tf, _, _, _, _ = analyze_template_text(item["template"], f"{base}:chat_template[{tname}]")
                             findings.extend(tf)
-                coverage["chat_vorlagen"] = "vollständig"
+                coverage["chat_vorlagen"] = "unvollständig" if isinstance(ct, list) and len(ct) > 64 else "vollständig"
 
             # 2. config.json -> auto_map / custom_pipelines (trust_remote_code risk!)
             if base == "config.json":
@@ -4778,11 +4955,13 @@ def scan_hf_config_or_template(
                         aktion=L("Inspect bundled .py files before loading.", "Mitgelieferte .py-Dateien vor dem Laden prüfen."),
                     ))
                     # Statically inspect referenced local .py files inside the same folder
-                    folder = os.path.dirname(os.path.abspath(reader.path))
+                    folder = os.path.dirname(os.path.abspath(label if os.path.isabs(label) else reader.path))
                     checked_py: Set[str] = set()
                     for rv in auto_map.values():
                         targets_v = rv if isinstance(rv, list) else [rv]
                         for entry in targets_v:
+                            if isinstance(entry, str) and "--" in entry:
+                                findings.append(_risk("REPO-002", "config.json", L("Code from a second repository", "Code aus einem zweiten Projekt"), entry))
                             if not isinstance(entry, str) or "--" in entry:
                                 continue
                             mod_file = entry.split(".", 1)[0] + ".py"
@@ -4830,12 +5009,15 @@ def scan_hf_config_or_template(
             if base.endswith(MODEL_INDEX_SUFFIXES) and isinstance(obj.get("weight_map"), dict):
                 res["format"] = "HF Shard-Index"
                 wmap = obj["weight_map"]
-                folder = os.path.dirname(os.path.abspath(reader.path))
+                folder = os.path.dirname(os.path.abspath(label if os.path.isabs(label) else reader.path))
                 shards = sorted(set(v for v in wmap.values() if isinstance(v, str)))
                 missing_shards = 0
                 for sh in shards:
                     norm_sh = sh.replace("\\", "/")
-                    if os.path.isabs(sh) or ".." in norm_sh.split("/") or "://" in sh:
+                    shard_path = os.path.join(folder, sh)
+                    if (os.path.isabs(sh) or ".." in norm_sh.split("/") or "://" in sh or
+                            (not os.path.realpath(shard_path).startswith(os.path.realpath(folder) + os.sep)
+                             and not _resolve_hf_snapshot_link(shard_path))):
                         findings.append(RuleFinding(
                             id="REF-001",
                             titel=L("Unsafe shard path in weight_map", "Unsicherer Shard-Pfad in weight_map"),
@@ -4915,14 +5097,26 @@ def scan_archive_safe(
                         ))
                     if zi.flag_bits & 0x1 or zi.is_dir():
                         continue
-                    if ln.endswith((".pkl", ".pickle", ".jinja")) or os.path.basename(ln) in ("tokenizer_config.json", "chat_template.json", "modelfile"):
+                    if ln.endswith((".pt", ".pkl", ".pickle", ".jinja")) or os.path.basename(ln) in ("tokenizer_config.json", "chat_template.json", "modelfile"):
                         if zi.file_size <= MAX_ARCHIVE_MEMBER_BYTES and (decompressed + zi.file_size) <= MAX_ARCHIVE_TOTAL_BYTES:
                             with zf.open(zi, "r") as mf:
                                 mdata = mf.read(MAX_ARCHIVE_MEMBER_BYTES)
                             decompressed += len(mdata)
                             reader.bytes_read += len(mdata)
                             inspected_members += 1
-                            if ln.endswith((".pkl", ".pickle")):
+                            if ln.endswith(".pt") and mdata.startswith(b"PK"):
+                                with zipfile.ZipFile(io.BytesIO(mdata)) as nested:
+                                    for member in nested.infolist()[:MAX_ARCHIVE_MEMBERS]:
+                                        if not member.filename.lower().endswith((".pkl", ".pickle")):
+                                            continue
+                                        if member.file_size > MAX_ARCHIVE_MEMBER_BYTES or decompressed + member.file_size > MAX_ARCHIVE_TOTAL_BYTES or member.flag_bits & 1:
+                                            coverage[zn] = "unvollständig (Budget)"
+                                            continue
+                                        inner = nested.read(member)
+                                        decompressed += len(inner)
+                                        pf, coverage[zn], _ = analyze_pickle_bytes(inner, region=zn)
+                                        findings.extend(pf)
+                            elif ln.endswith((".pt", ".pkl", ".pickle")):
                                 pf, _, _ = analyze_pickle_bytes(mdata, region=f"zip:{zn}")
                                 findings.extend(pf)
                             else:
@@ -6020,8 +6214,8 @@ def scan_ollama_stores(
                         elif media.endswith((".template", ".system", ".messages")):
                             kind = media.rsplit(".", 1)[-1]
                             try:
-                                with SafeFileReader(real_blob, byte_budget=MAX_TEMPLATE_CHARS) as br:
-                                    raw_t = br.read_at(0, min(br.size, MAX_TEMPLATE_CHARS))
+                                with SafeFileReader(real_blob, byte_budget=MAX_TEMPLATE_CHARS + 1) as br:
+                                    raw_t = br.read_at(0, min(br.size, MAX_TEMPLATE_CHARS + 1))
                                 text = raw_t.decode("utf-8", errors="replace")
                             except Exception:
                                 continue
@@ -6372,6 +6566,11 @@ def scan_hf_remote(
         if not isinstance(entry, dict) or entry.get("type") != "file":
             continue
         path = str(entry.get("path", ""))
+        normalized = path.replace("\\", "/")
+        if ".." in normalized.split("/") or normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+            item = {"datei": path, "pfad": path, "format": "HF", "groesse": 0, "gelesene_bytes": 0}
+            results.append(_finalize_artifact_result(item, [_risk("REF-001", "HF", L("Unsafe download path", "Unsicherer Downloadpfad"), path)], {"path": "vollständig"}))
+            continue
         low = path.lower()
         if only_file and path != only_file:
             continue
