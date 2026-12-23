@@ -16,8 +16,6 @@ class ScanMatrix(OfflineCase):
     def test_synthetic_files(self) -> None:
         cases = build_all_fixtures(str(self.root))
         for case in cases:
-            if case.case_id in ("C04", "C05"):
-                continue
             with self.subTest(case=case.case_id):
                 if case.expected == "NONZERO_EXIT":
                     self.assertEqual(

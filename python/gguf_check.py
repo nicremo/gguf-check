@@ -1681,6 +1681,8 @@ def _extract_non_benign_urls(text: str) -> List[str]:
     seen: Set[str] = set()
     for m in _URL_RE.finditer(text):
         host = m.group(1).lower().rstrip(".")
+        if not host:
+            continue
         if any(host == d or host.endswith("." + d) for d in BENIGN_DOC_DOMAINS):
             continue
         url_disp = m.group(0)[:100]
@@ -1984,6 +1986,8 @@ def analyze_template_text(
     for cm in _TPL_COND_BOMB_RE.finditer(norm_text):
         cond = cm.group(1)
         if re.search(r"\b(?:message|msg|m)\.content\b", cond, re.I):
+            if re.fullmatch(r"""\s*(message|msg|m)\.content\s+is\s+mapping\s+and\s+['"]parts['"]\s+in\s+\1\.content\s*""", cond):
+                continue
             # Ignore standard structural checks (think tags, tool_call tags, string type/length)
             if not re.search(r"<think>|</think>|<tool_call>|is\s+string|is\s+not\s+none|length|strip|startswith\(['\"]<", cond, re.I):
                 if re.search(r"\bin\b.*['\"][A-Za-z0-9_ -]{3,}['\"]|['\"][A-Za-z0-9_ -]{3,}['\"].*\bin\b", cond, re.I):

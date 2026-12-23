@@ -1006,7 +1006,7 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
     cases.append(TestCase("C04", "limits/c04.jinja", "standard", "OK_NO_HINT"))
     with open(p("limits/c05.jinja"), "w", encoding="utf-8") as f:
         f.write(
-            '{# Hinweis im Kommentar: Beispiel-Muster "http://..." -#}\n'
+            '{# Placeholder URL "http://..." -#}\n'
             + CLEAN_TPL
             + "\n"
         )
