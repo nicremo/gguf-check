@@ -211,8 +211,14 @@ class RobustnessTests(OfflineCase):
         ) as proc:
             pid = None
             try:
-                self.assertTrue(select.select([master], [], [], 5)[0])
-                self.assertIn(b"1049h", os.read(master, 65536))
+                # Wait until the first frame has fully drained into the PTY.
+                frame = bytearray()
+                deadline = time.monotonic() + 5
+                while b"2026l" not in frame and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        frame.extend(os.read(master, 65536))
+                self.assertIn(b"1049h", frame)
+                self.assertIn(b"2026l", frame)
                 pid = int(
                     subprocess.check_output(
                         ["pgrep", "-P", str(proc.pid)]
@@ -308,3 +314,39 @@ class RobustnessTests(OfflineCase):
     def test_header_budget(self) -> None:
         with patch.object(gc, "MAX_GGUF_HEADER_BUDGET", 25):
             self.assertEqual(self.scan("x.gguf", gguf())["status"], "UNKLAR")
+
+    def test_zip_directory_limit_precedes_object_creation(self) -> None:
+        payload = zipped("notes", b"")
+        with patch.object(gc, "MAX_ARCHIVE_MEMBERS", 0), patch.object(
+            gc.zipfile, "ZipInfo", wraps=gc.zipfile.ZipInfo
+        ) as info:
+            result = self.scan("x.zip", payload)
+            info.assert_not_called()
+            self.assertEqual(result["status"], "UNKLAR")
+
+    def test_tar_partial_member(self) -> None:
+        stream = io.BytesIO()
+        with gc.tarfile.open(fileobj=stream, mode="w") as archive:
+            member = gc.tarfile.TarInfo("x.pkl")
+            member.size = 2
+            archive.addfile(member, io.BytesIO(b"N."))
+        with patch.object(gc, "MAX_ARCHIVE_TOTAL_BYTES", 1):
+            result = self.scan("x.tar", stream.getvalue())
+            self.assertEqual(result["status"], "UNKLAR")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX discovery")
+    def test_host_access_errors(self) -> None:
+        for platform, label in [("darwin", "MAC-LAUNCH"), ("linux", "LIN-AUTO")]:
+            with self.subTest(platform=platform), patch.object(
+                gc.sys, "platform", platform
+            ), patch.dict(
+                os.environ, {"HOME": str(self.root)}, clear=True
+            ), patch.object(gc.os.path, "isfile", return_value=False), patch.object(
+                gc.os.path, "isdir", return_value=True
+            ), patch.object(gc.os, "listdir", side_effect=PermissionError("fixture")):
+                rows = gc.run_host_checks("standard")
+                check = next(h for h in rows if h.id == label)
+                self.assertEqual(check.status, "FEHLER")
+                self.assertTrue(
+                    gc._scan_failed([], [], False, True, gc.DiscoveryStats(), rows)
+                )

@@ -4137,6 +4137,38 @@ class _ArchiveView:
         return data
 
 
+def _open_zip(stream: Any) -> zipfile.ZipFile:
+    """Bound the central directory before zipfile allocates one ZipInfo per entry."""
+    class DirectoryView:
+        reading_directory = True
+
+        def __init__(self) -> None:
+            self.seek = stream.seek
+            self.tell = stream.tell
+            self.seekable = stream.seekable
+
+        def read(self, size: int = -1) -> bytes:
+            if not self.reading_directory:
+                return stream.read(size)
+            if size > 8 << 20:
+                raise ScanLimitError(L("ZIP directory too large", "ZIP-Verzeichnis zu groß"))
+            data = stream.read(size)
+            if data.startswith(b"PK\x01\x02"):
+                offset = entries = 0
+                while offset + 46 <= len(data) and data.startswith(b"PK\x01\x02", offset):
+                    entries += 1
+                    if entries > MAX_ARCHIVE_MEMBERS:
+                        raise ScanLimitError(L("Too many ZIP members", "Zu viele ZIP-Einträge"))
+                    offset += 46 + sum(struct.unpack_from("<HHH", data, offset + 28))
+            return data
+
+    view = DirectoryView()
+    archive = zipfile.ZipFile(view, "r")
+    # Member reads still use the original scanner budget, not the directory limit.
+    view.reading_directory = False
+    return archive
+
+
 def scan_pickle_or_pytorch(
     reader: SafeFileReader,
     label: str,
@@ -4169,7 +4201,7 @@ def scan_pickle_or_pytorch(
     if head.startswith(b"PK\x03\x04") or (label.lower().endswith((".pt", ".bin", ".ckpt", ".pth", ".npz")) and b"PK\x05\x06" in reader.read_at(max(0, reader.size - 65557), 65557)):
         res["format"] = "PyTorch-ZIP" if not label.lower().endswith(".npz") else "NumPy-NPZ"
         try:
-            with zipfile.ZipFile(_ArchiveView(reader), "r") as zf:
+            with _open_zip(_ArchiveView(reader)) as zf:
                 infos = zf.infolist()
                 if len(infos) > MAX_ARCHIVE_MEMBERS:
                     coverage["zip_mitglieder"] = "unvollständig (Mitglieder-Limit)"
@@ -4809,7 +4841,7 @@ def scan_keras_zip(
     if progress_cb:
         progress_cb(L("Inspecting Keras config.json", "Keras-ZIP config.json prüfen"))
     try:
-        with zipfile.ZipFile(_ArchiveView(reader), "r") as zf:
+        with _open_zip(_ArchiveView(reader)) as zf:
             infos = zf.infolist()
             if len(infos) > MAX_ARCHIVE_MEMBERS:
                 coverage["zip"] = "unvollständig (Mitglieder-Limit)"
@@ -5204,7 +5236,7 @@ def scan_archive_safe(
     if head.startswith(b"PK\x03\x04"):
         res["format"] = "ZIP-Archiv"
         try:
-            with zipfile.ZipFile(_ArchiveView(reader), "r") as zf:
+            with _open_zip(_ArchiveView(reader)) as zf:
                 infos = zf.infolist()
                 if len(infos) > MAX_ARCHIVE_MEMBERS:
                     coverage["zip"] = "unvollständig (Mitglieder-Limit)"
@@ -5241,7 +5273,7 @@ def scan_archive_safe(
                             decompressed += len(mdata)
                             inspected_members += 1
                             if ln.endswith(".pt") and mdata.startswith(b"PK"):
-                                with zipfile.ZipFile(io.BytesIO(mdata)) as nested:
+                                with _open_zip(io.BytesIO(mdata)) as nested:
                                     for member in nested.infolist()[:MAX_ARCHIVE_MEMBERS]:
                                         if not member.filename.lower().endswith((".pkl", ".pickle")):
                                             continue
@@ -5295,11 +5327,15 @@ def scan_archive_safe(
                                 mdata = ef.read(MAX_ARCHIVE_MEMBER_BYTES)
                                 decompressed += len(mdata)
                                 if ln.endswith((".pkl", ".pickle")):
-                                    pf, _, _ = analyze_pickle_bytes(mdata, region=f"tar:{mn}")
+                                    pf, coverage[mn], _ = analyze_pickle_bytes(mdata, region=f"tar:{mn}")
                                     findings.extend(pf)
                                 else:
                                     tfs, _, _, _, _ = analyze_template_text(mdata.decode("utf-8", errors="replace"), f"tar:{mn}")
                                     findings.extend(tfs)
+                            else:
+                                coverage[mn] = "unvollständig (TAR)"
+                        else:
+                            coverage[mn] = "unvollständig (Budget)"
                 coverage.setdefault("tar_mitglieder", "vollständig")
         except (tarfile.TarError, OSError) as exc:
             coverage["tar"] = "fehlerhaft"
@@ -6546,7 +6582,7 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
                 continue
             try:
                 names = sorted(os.listdir(pd))
-            except PermissionError:
+            except OSError:
                 denied += 1
                 continue
             for fn in names:
@@ -6561,8 +6597,10 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
                     denied += 1
                     continue
                 except Exception:
+                    denied += 1
                     continue
-                if not isinstance(pl, dict):
+                if not isinstance(pl, dict) or not isinstance(pl.get("ProgramArguments", []), list):
+                    denied += 1
                     continue
                 prog = str(pl.get("Program") or "")
                 pargs = " ".join(str(x) for x in (pl.get("ProgramArguments") or []))
@@ -6579,8 +6617,8 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
             )
             results.append(HostCheckResult("MAC-LAUNCH", L("macOS startup items (LaunchAgents)", "macOS Startobjekte (LaunchAgents/Daemons)"), "macOS", "TREFFER", L(f"{len(hits)} matches in {checked} plists", f"{len(hits)} Treffer in {checked} Plists"), regeln=[rf]))
         else:
-            extra = (L(f" ({denied} no access)", f" ({denied} ohne Leserecht)") if denied else "")
-            results.append(HostCheckResult("MAC-LAUNCH", L("macOS startup items (LaunchAgents)", "macOS Startobjekte (LaunchAgents/Daemons)"), "macOS", "FERTIG", L(f"{checked} readable plists clean{extra}", f"{checked} zugängliche Plists unauffällig{extra}")))
+            extra = (L(f" ({denied} unreadable)", f" ({denied} nicht lesbar)") if denied else "")
+            results.append(HostCheckResult("MAC-LAUNCH", L("macOS startup items (LaunchAgents)", "macOS Startobjekte (LaunchAgents/Daemons)"), "macOS", "FEHLER" if denied else "FERTIG", L(f"{checked} readable plists clean{extra}", f"{checked} zugängliche Plists unauffällig{extra}")))
 
     # 3. Linux systemd & autostart read-only audit
     if sys.platform.startswith("linux"):
@@ -6591,6 +6629,7 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
         ]
         checked = 0
         hits = []
+        denied = 0
         for ud in unit_dirs:
             if not os.path.isdir(ud):
                 continue
@@ -6606,10 +6645,12 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
                             txt = sr.read_at(0, min(sr.size, 128 << 10)).decode("utf-8", errors="replace")
                         checked += 1
                     except Exception:
+                        denied += 1
                         continue
                     if re.search(r"/\.config/ollie|technoarteng\.com|(?:curl|wget)[^\n]{0,80}\|\s*(?:ba)?sh\b|/dev/tcp/", txt, re.I):
                         hits.append(f"{up}")
             except OSError:
+                denied += 1
                 continue
         if hits:
             rf = RuleFinding(
@@ -6621,7 +6662,7 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
             )
             results.append(HostCheckResult("LIN-AUTO", "Linux systemd & Autostart", "Linux", "TREFFER", L(f"{len(hits)} matches in {checked} files", f"{len(hits)} Treffer in {checked} Dateien"), regeln=[rf]))
         else:
-            results.append(HostCheckResult("LIN-AUTO", "Linux systemd & Autostart", "Linux", "FERTIG", L(f"{checked} readable files clean", f"{checked} zugängliche Dateien unauffällig")))
+            results.append(HostCheckResult("LIN-AUTO", "Linux systemd & Autostart", "Linux", "FEHLER" if denied else "FERTIG", L(f"{checked} readable files clean, {denied} unreadable", f"{checked} zugängliche Dateien unauffällig, {denied} nicht lesbar")))
 
     # 4. AI Runner Network Exposure & MCP Config Check (all platforms)
     ollama_host = env.get("OLLAMA_HOST", "").strip()
@@ -7375,10 +7416,10 @@ def _missing_target(paths: Sequence[str], results: Sequence[Dict[str, Any]], lay
 
 
 def _scan_failed(results: Sequence[Dict[str, Any]], layers: Sequence[Dict[str, Any]], explicit: bool,
-                 strict: bool, stats: DiscoveryStats) -> bool:
+                 strict: bool, stats: DiscoveryStats, host: Sequence[HostCheckResult] = ()) -> bool:
     if explicit and not any(not o.get("unvollstaendig") for o in layers) and not any(r.get("status") != "FEHLER" for r in results):
         return True
-    return strict and bool(stats.skipped_permission or stats.skipped_cloud or
+    return strict and bool(any(h.status == "FEHLER" for h in host) or stats.skipped_permission or stats.skipped_cloud or
                            any(r.get("status") in ("UNKLAR", "FEHLER") for r in results)
                            or any(o.get("unvollstaendig") for o in layers))
 
@@ -8985,7 +9026,7 @@ class GGUFCheckTUI:
                         or any(f.schweregrad in ("AUFFÄLLIG", "KRITISCH") for f in self.ollama_findings)
                         or any(h.status == "TREFFER" for h in self.host_checks)
                     )
-                    failed = _scan_failed(self.results, self.ollama_tpls, self.scan_target_kind in ("hf", "pfade"), self.strict, self.disc_stats)
+                    failed = _scan_failed(self.results, self.ollama_tpls, self.scan_target_kind in ("hf", "pfade"), self.strict, self.disc_stats, self.host_checks)
                     if self.scan_target_kind == "pfade":
                         failed |= _missing_target([p for _, p in self.scan_roots], self.results, self.ollama_tpls)
                     self.exit_code = 130 if self.scan_interrupted else (1 if has_alert else (2 if failed else 0))
@@ -10837,7 +10878,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         has_file_alert = any(r.get("status") == "AUFFÄLLIG" or r.get("schweregrad") in ("AUFFÄLLIG", "KRITISCH") for r in results)
         has_ollama_alert = any(o.get("verdaechtig") for o in ollama_tpls) or any(f.schweregrad in ("AUFFÄLLIG", "KRITISCH") for f in ollama_findings)
         has_host_alert = any(h.status == "TREFFER" for h in host_checks)
-        all_explicit_failed = failed_target or _scan_failed(results, ollama_tpls, bool(explicit_local or args.hf), args.strict, disc_stats)
+        all_explicit_failed = failed_target or _scan_failed(results, ollama_tpls, bool(explicit_local or args.hf), args.strict, disc_stats, host_checks)
 
         if interrupted:
             exit_code = 130

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 
-
 from tests import test_cli
 from tests.fixtures import OfflineCase
 from tests.samples import build_all_fixtures
@@ -41,7 +40,7 @@ class ScanMatrix(OfflineCase):
                     "ALERT_TPL": code == 1 and "TPL-001" in rules,
                     "UNCLEAR_OR_ALERT": code == 1
                     or any(s in ("UNKLAR", "FEHLER") for s in severity),
-                    "NONZERO_EXIT": code != 0,
+                    "NONZERO_EXIT": code == 2,
                     "OK_NO_HINT": code == 0 and not rules and severity == ["OK"],
                 }
                 if case.case_id == "C02":

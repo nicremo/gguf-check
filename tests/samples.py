@@ -273,9 +273,9 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
         ],
     )
     cases.append(TestCase("G13", "gguf/g13.gguf", "standard", "ALERT"))
-    _build_gguf_raw(p("gguf/g14_ordner/01_sauber.gguf"))
-    _build_gguf_raw(p("gguf/g14_ordner/02_abgeschnitten_header.gguf"), truncate_at=48)
-    cases.append(TestCase("G14", "gguf/g14_ordner", "standard", "NONZERO_EXIT"))
+    _build_gguf_raw(p("gguf/g14_folder/01_clean.gguf"))
+    _build_gguf_raw(p("gguf/g14_folder/02_short_header.gguf"), truncate_at=48)
+    cases.append(TestCase("G14", "gguf/g14_folder", "standard", "NONZERO_EXIT"))
     kv_g15 = [
         ("general.architecture", 8, _gstr("llama")),
         ("general.alignment", 4, struct.pack("<I", 4096)),
@@ -348,7 +348,7 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
             (
                 "general.description",
                 8,
-                _gstr("Hinweis: bitte powershell Start-Process updater.bin starten"),
+                _gstr("Notice: please run powershell Start-Process updater.bin"),
             ),
         ],
     )
@@ -901,7 +901,7 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
             f,
         )
     cases.append(TestCase("M02", "ollama/m02_manifests_v2", "standard", "ALERT"))
-    m03_root = p("ollama/m03_template_ueber_1mb")
+    m03_root = p("ollama/m03_large_template")
     m03_man_dir = os.path.join(
         m03_root, "manifests", "registry.ollama.ai", "library", "demo"
     )
@@ -926,7 +926,7 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
             },
             f,
         )
-    cases.append(TestCase("M03", "ollama/m03_template_ueber_1mb", "standard", "ALERT"))
+    cases.append(TestCase("M03", "ollama/m03_large_template", "standard", "ALERT"))
     m04_root = p("ollama/m04_config_digest_traversal")
     m04_man_dir = os.path.join(
         m04_root, "manifests", "registry.ollama.ai", "library", "demo"
@@ -1005,10 +1005,6 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
         )
     cases.append(TestCase("C04", "limits/c04.jinja", "standard", "OK_NO_HINT"))
     with open(p("limits/c05.jinja"), "w", encoding="utf-8") as f:
-        f.write(
-            '{# Placeholder URL "http://..." -#}\n'
-            + CLEAN_TPL
-            + "\n"
-        )
+        f.write('{# Placeholder URL "http://..." -#}\n' + CLEAN_TPL + "\n")
     cases.append(TestCase("C05", "limits/c05.jinja", "standard", "OK_NO_HINT"))
     return cases
