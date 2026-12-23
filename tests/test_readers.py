@@ -263,3 +263,48 @@ class ReferencesAndReports(OfflineCase):
                             "w": {"dtype": "F32", "shape": [10**2150] * 2, "data_offsets": [0, 0]}}, b"")
         row = self.scan("x.safetensors", data)
         self.assertEqual({r["id"] for r in row["regeln"]}, {"TPL-002", "FMT-001"})
+
+
+class ManifestLists(OfflineCase):
+    invoke = test_cli.CommandTests.invoke
+
+    def blob(self, data: bytes) -> str:
+        digest = hashlib.sha256(data).hexdigest()
+        self.write("blobs/sha256-" + digest, data)
+        return "sha256:" + digest
+
+    def test_nested_lists_and_cycles(self) -> None:
+        template = self.blob(b"{{ example.__class__ }}")
+        leaf = self.blob(json.dumps({"layers": [{"mediaType": "image.template", "digest": template}]}).encode())
+        middle = self.blob(json.dumps({"manifests": [{"digest": leaf}]}).encode())
+        path = "manifests-v2/library/demo/latest"
+        self.write(path, json.dumps({"manifests": [{"digest": middle}]}).encode())
+        _, rows, found = gc.scan_ollama_stores([("test", str(self.root))])
+        self.assertIn("TPL-002", [r.id for r in found])
+        self.assertFalse(any(r["unvollstaendig"] for r in rows))
+        cycle = {"digest": "sha256:" + "a" * 64}
+        self.write("blobs/sha256-" + "a" * 64, json.dumps({"manifests": [cycle]}).encode())
+        self.write(path, json.dumps({"manifests": [cycle, {"digest": middle}]}).encode())
+        _, rows, found = gc.scan_ollama_stores([("test", str(self.root))])
+        self.assertIn("TPL-002", [r.id for r in found])
+        self.assertTrue(any(r["unvollstaendig"] for r in rows))
+
+    def test_manifest_validation(self) -> None:
+        path = "manifests/library/demo/latest"
+        self.write(path, b'{"layers":[],"layers":[]}')
+        _, rows, _ = gc.scan_ollama_stores([("test", str(self.root))])
+        self.assertTrue(rows[0]["unvollstaendig"])
+        for key in ("manifests", "layers"):
+            self.write(path, json.dumps({key: [{"digest": "sha256:" + "0" * 64 + "\n"}]}).encode())
+            _, _, found = gc.scan_ollama_stores([("test", str(self.root))])
+            self.assertIn("REF-001", [r.id for r in found])
+
+    def test_ollama_model_coverage(self) -> None:
+        template = self.blob(b"{{ .Prompt }}")
+        for model, result in ((b"GGUF", 2), (gguf(), 0)):
+            layers = [{"mediaType": "image.model", "digest": self.blob(model)},
+                      {"mediaType": "image.template", "digest": template}]
+            self.write("manifests/library/demo/latest", json.dumps({"layers": layers}).encode())
+            for mode in ("only", "standard", "deep"):
+                code, output, _ = self.invoke("--" + mode, "--strict", "--json", "-", str(self.root))
+                self.assertEqual(code, result, output)

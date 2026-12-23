@@ -6302,13 +6302,17 @@ def scan_candidate_file(
 # 8. CROSS-PLATFORM DISCOVERY (ONLY / STANDARD / DEEP), OLLAMA & HOST IOCS
 # =============================================================================
 
-def _safe_read_small_json(path: str) -> Optional[Dict[str, Any]]:
+def _safe_read_small_json(path: str, duplicates: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
     try:
         with SafeFileReader(path, allow_symlink=True, byte_budget=MAX_SETTINGS_BYTES) as r:
             if r.size > MAX_SETTINGS_BYTES:
                 return None
             raw = r.read_at(0, r.size)
-        obj = json.loads(raw.decode("utf-8", errors="replace"))
+        if duplicates is None:
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+        else:
+            obj, keys = _json_loads_check_dups(raw.decode("utf-8"))
+            duplicates.extend(keys)
         return obj if isinstance(obj, dict) else None
     except Exception:
         return None
@@ -7002,6 +7006,75 @@ def _ollama_repo(name: str) -> str:
     return re.sub(r"^(?:registry\.ollama\.ai/|ollama\.com/)?(?:library/)?", "", name.lower())
 
 
+def _ollama_layers(man: Dict[str, Any], broot: str, real_broot: str, model: str,
+                   incomplete: Callable[[str, str], None]) -> Iterable[Any]:
+    """Visit installed runner variants with one shared limit, including nested lists."""
+    remaining = 64
+    visited: Set[str] = set()
+
+    def visit(doc: Dict[str, Any], parents: Set[str]) -> Iterable[Any]:
+        nonlocal remaining
+        layers = doc.get("layers")
+        variants = doc.get("manifests")
+        if isinstance(layers, list):
+            yield from layers
+        elif isinstance(variants, list) and variants:
+            installed = False
+            for entry in variants:
+                if not remaining:
+                    incomplete(model, L("Manifest list limit", "Manifestlisten-Limit"))
+                    break
+                remaining -= 1
+                dm = OLLAMA_DIGEST_RE.fullmatch(str(entry.get("digest") or "")) if isinstance(entry, dict) else None
+                if not dm:
+                    yield entry  # Report the invalid digest alongside invalid layer references.
+                    continue
+                child = os.path.realpath(os.path.join(broot, "sha256-" + dm.group(1)))
+                if (not real_broot or os.path.islink(broot) or not child.startswith(real_broot + os.sep)
+                        or not os.path.isfile(child)):
+                    continue  # Other runners need not be installed.
+                installed = True
+                if child in parents:
+                    incomplete(model, L("Manifest cycle", "Zyklische Manifestliste"))
+                    continue
+                if child in visited:
+                    continue
+                visited.add(child)
+                duplicates: List[str] = []
+                sub = _safe_read_small_json(child, duplicates)
+                if sub is None or duplicates:
+                    incomplete(model, L("Unreadable or ambiguous manifest", "Unlesbares oder mehrdeutiges Manifest"))
+                if sub is not None:
+                    yield from visit(sub, parents | {child})
+            if not installed:
+                incomplete(model, L("Missing or inaccessible model component", "Modellbestandteil fehlt oder ist nicht zugänglich"))
+        else:
+            incomplete(model, L("Missing layer list", "Liste der Bestandteile fehlt"))
+        if isinstance(doc.get("config"), dict):
+            yield doc["config"]
+
+    yield from visit(man, set())
+
+
+def _account_ollama_models(names: Dict[str, str], candidates: Sequence[ScanCandidate],
+                           rows: List[Dict[str, Any]]) -> None:
+    # Raw tensor layers have no standalone format. Model blobs must have a reader.
+    if not names:
+        return
+    checked = {c.dev_ino for c in candidates}
+    for path, name in names.items():
+        if name.endswith(" (Tensor-Layer)"):
+            continue
+        try:
+            st = os.lstat(win_long_path(path))
+            if (st.st_dev, st.st_ino) in checked:
+                continue
+        except OSError:
+            pass
+        rows.append({"modell": name, "art": "model", "unvollstaendig": True, "regeln": [],
+                     "verdaechtig": [], "hinweise": [L("Model component not inspected", "Modellbestandteil nicht geprüft")]})
+
+
 def scan_ollama_stores(
     roots: Sequence[Tuple[str, str]],
 ) -> Tuple[Dict[str, str], List[Dict[str, Any]], List[RuleFinding]]:
@@ -7045,7 +7118,10 @@ def scan_ollama_stores(
                         if (not real_broot or os.path.islink(broot) or os.path.dirname(source) != real_broot
                                 or not re.fullmatch(r"sha256-[0-9a-f]{64}", os.path.basename(source))):
                             source = None
-                    man = _safe_read_small_json(source) if source else None
+                    duplicates: List[str] = []
+                    man = _safe_read_small_json(source, duplicates) if source else None
+                    if duplicates:
+                        incomplete(os.path.relpath(mp, mroot), L("Duplicate manifest keys", "Doppelte Manifest-Schlüssel"))
                     if man is None:
                         incomplete(os.path.relpath(mp, mroot), L("Unreadable manifest", "Manifest nicht lesbar"))
                         continue
@@ -7072,32 +7148,7 @@ def scan_ollama_stores(
                             aktion=L("Remove with 'ollama rm' after review and do not run.", "Modell sofort mit 'ollama rm' entfernen (nach Prüfung) und nicht starten."),
                         ))
 
-                    layers = man.get("layers")
-                    variants = man.get("manifests")
-                    if not isinstance(layers, list) and isinstance(variants, list) and variants:
-                        # A manifest list names one manifest per runner. Only installed variants have a blob.
-                        layers = []
-                        for entry in variants[:64]:
-                            dm = OLLAMA_DIGEST_RE.match(str(entry.get("digest") or "")) if isinstance(entry, dict) else None
-                            if not dm:
-                                layers.append(entry)
-                                continue
-                            child = os.path.realpath(os.path.join(broot, "sha256-" + dm.group(1)))
-                            if (not real_broot or os.path.islink(broot) or not child.startswith(real_broot + os.sep)
-                                    or not os.path.isfile(child)):
-                                continue
-                            sub = _safe_read_small_json(child)
-                            if not isinstance(sub, dict) or not isinstance(sub.get("layers"), list):
-                                incomplete(model_name, L("Unreadable manifest", "Manifest nicht lesbar"))
-                                continue
-                            layers += sub["layers"] + ([sub["config"]] if isinstance(sub.get("config"), dict) else [])
-                        if not layers or len(variants) > 64:
-                            incomplete(model_name, L("Missing or inaccessible model component", "Modellbestandteil fehlt oder ist nicht zugänglich"))
-                    if not isinstance(layers, list):
-                        incomplete(model_name, L("Missing layer list", "Liste der Bestandteile fehlt"))
-                        continue
-                    if isinstance(man.get("config"), dict):
-                        layers = layers + [man["config"]]
+                    layers = _ollama_layers(man, broot, real_broot, model_name, incomplete)
                     tensor_layer_count = 0
                     for layer in layers:
                         if not isinstance(layer, dict):
@@ -7105,7 +7156,7 @@ def scan_ollama_stores(
                             continue
                         digest = str(layer.get("digest") or "")
                         media = str(layer.get("mediaType") or "")
-                        dm = OLLAMA_DIGEST_RE.match(digest)
+                        dm = OLLAMA_DIGEST_RE.fullmatch(digest)
                         if not dm:
                             extra_findings.append(RuleFinding(
                                 id="REF-001",
@@ -7132,7 +7183,7 @@ def scan_ollama_stores(
                             blob_names[real_blob] = f"Ollama {model_name}"
                         elif media.endswith(".tensor"):
                             tensor_layer_count += 1
-                            blob_names[real_blob] = f"Ollama {model_name} (Tensor-Layer)"
+                            blob_names.setdefault(real_blob, f"Ollama {model_name} (Tensor-Layer)")
                         elif media.endswith((".template", ".system", ".messages")):
                             kind = media.rsplit(".", 1)[-1]
                             try:
@@ -9676,7 +9727,6 @@ class GGUFCheckTUI:
             q.put(("phase", (1, L("Finding AI files & drives", "Dateien & Laufwerke suchen"))))
 
             ol_names, ol_tpls, ol_findings = scan_ollama_stores(roots)
-            q.put(("ollama", (ol_tpls, ol_findings)))
 
             def _on_disc(st: DiscoveryStats, cur: str) -> None:
                 q.put(("disc", (st.dirs_visited, st.files_seen, st.candidates_found, st.total_candidate_bytes,
@@ -9690,6 +9740,8 @@ class GGUFCheckTUI:
                 stop_event=stop_ev,
                 progress_cb=_on_disc,
             )
+            _account_ollama_models(ol_names, candidates, ol_tpls)
+            q.put(("ollama", (ol_tpls, ol_findings)))
             q.put(("disc_final", dstats))
             q.put(("candidates_total", (len(candidates), sum(c.size for c in candidates))))
             q.put(("phase", (2, L("Scanning AI models & formats", "KI-Modelle & Formate prüfen"))))
@@ -11659,6 +11711,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 stop_event=stop_event,
                 progress_cb=_on_disc,
             )
+            _account_ollama_models(ollama_blob_names, candidates, ollama_tpls)
             ui.clear_live()
             if not ui.quiet:
                 ui.println(
