@@ -165,12 +165,14 @@ def tr_cov_val(v: str) -> str:
         "eingeschränkt (HDF5-Gewichte)": "partial (HDF5 weights)",
         "keine .pkl-Mitglieder gefunden": "no .pkl entries",
     }
+    if v.startswith("unbekannte npy-Version "):
+        return v.replace("unbekannte npy-Version ", "unknown NPY version ")
     if v in exact:
         return exact[v]
     if v.startswith("unvollständig"):
         return v.replace("unvollständig", "partial").replace("Budget", "budget").replace("Größenlimit", "size limit").replace("Mitglieder-Limit", "entry limit")
     if v.startswith("vollständig"):
-        return v.replace("vollständig", "complete")
+        return v.replace("vollständig", "complete").replace("relevante Mitglieder", "relevant entries")
     return v
 
 # =============================================================================
@@ -1004,7 +1006,7 @@ class SafeFileReader:
         if n <= 0 or off >= self.size:
             return b""
         if off < 0:
-            raise ValueError("Negativer Offset")
+            raise ValueError(L("Negative offset", "Negativer Offset"))
         want = min(n, self.size - off)
         self._check_budget(want)
         self._f.seek(off, os.SEEK_SET)
@@ -2172,7 +2174,7 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
             for _ in range(n):
                 slen = _gguf_unpack(r, "Q", endian)
                 if slen > MAX_GGUF_STRING_BYTES:
-                    raise ValueError("Unplausibel langer String in GGUF-Array")
+                    raise ValueError(L("Implausible string length in GGUF array", "Unplausibel langer String in GGUF-Array"))
                 r.skip(slen)
         elif et == 9:
             for _ in range(n):
@@ -2274,7 +2276,7 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         seen_tnames.add(tname)
         nd = _gguf_unpack(reader, "I", endian)
         if nd > 8:
-            raise ValueError(f"Unplausible Tensor-Dimensionszahl ({nd})")
+            raise ValueError(L(f"Invalid number of tensor dimensions ({nd})", f"Unplausible Tensor-Dimensionszahl ({nd})"))
         if nd > 4:
             anomalies.append(L(f"Tensor {escape_terminal(tname, 48)} has {nd} dimensions (maximum 4)", f"Tensor {escape_terminal(tname, 48)} hat {nd} Dimensionen (höchstens 4)"))
         dims = struct.unpack(f"{endian}{nd}Q", reader.read(8 * nd)) if nd else ()
@@ -3243,7 +3245,7 @@ def scan_gguf(
                         region="eof_overlay",
                         offset=expected_eof,
                         laenge=trailing,
-                        beleg=f"{fmt_bytes(trailing)} reine Nullbytes hinter dem letzten Tensor (erwartetes Padding <= {valid_pad} B)",
+                        beleg=L(f"{fmt_bytes(trailing)} of zeros after the last tensor (expected padding <= {valid_pad} B)", f"{fmt_bytes(trailing)} reine Nullbytes hinter dem letzten Tensor (erwartetes Padding <= {valid_pad} B)"),
                         bedeutung=L("Unusual empty zero-byte padding appended after weights.", "Ungewöhnlicher, aber leerer Nullbyte-Nachlauf hinter den Gewichten."),
                         aktion=L("Compare against the upstream file if the source is unknown.", "Bei unbekannter Quelle mit Originaldatei vergleichen."),
                     ))
@@ -3580,7 +3582,7 @@ def scan_safetensors(
             continue
         tensor_count += 1
         if not isinstance(info, dict):
-            oob_tensors.append(f"{name} (ungültiger Eintrag)")
+            oob_tensors.append(L(f"{name} (invalid entry)", f"{name} (ungültiger Eintrag)"))
             continue
         dtype = info.get("dtype")
         shape = info.get("shape")
@@ -3593,7 +3595,7 @@ def scan_safetensors(
             or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in offs)
             or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in shape)
         ):
-            oob_tensors.append(f"{name} (ungültige Felder)")
+            oob_tensors.append(L(f"{name} (invalid fields)", f"{name} (ungültige Felder)"))
             continue
         beg, end = offs[0], offs[1]
         if beg > end or end > data_total:
@@ -3695,7 +3697,7 @@ def scan_safetensors(
             region="eof_overlay",
             offset=data_base + cursor,
             laenge=trailing,
-            beleg=f"{fmt_bytes(trailing)} hinter dem letzten Tensor ({'; '.join(ov.verified_execs + ov.yara_hits) or ov.first_desc})",
+            beleg=L(f"{fmt_bytes(trailing)} after the last tensor ({'; '.join(ov.verified_execs + ov.yara_hits) or ov.first_desc})", f"{fmt_bytes(trailing)} hinter dem letzten Tensor ({'; '.join(ov.verified_execs + ov.yara_hits) or ov.first_desc})"),
             bedeutung=L("Unexpected trailing data exists after the last declared tensor.", "Hinter dem letzten deklarierten Tensor hängen unzulässige Daten an."),
             aktion=L("Do not use this file and verify its origin.", "Datei nicht nutzen und Herkunft prüfen."),
         ))
@@ -4407,7 +4409,7 @@ def _inspect_npy_bytes(data: bytes, region: str) -> Tuple[List[RuleFinding], str
         body_off = 12 + hlen
         hdr_s = data[12:body_off].decode("utf-8", errors="replace")
     else:
-        return [], f"unbekannte npy-Version {major}"
+        return [], L(f"unknown NPY version {major}", f"unbekannte npy-Version {major}")
     if _NPY_OBJECT.search(hdr_s):
         pf, pcov, _ = analyze_pickle_bytes(data[body_off:], region=f"{region}:object_pickle")
         if not pf:
@@ -4434,14 +4436,14 @@ def _pb_read_varint(buf: bytes, pos: int, end: int) -> Tuple[int, int]:
     shift = 0
     for _ in range(10):
         if pos >= end:
-            raise EOFError("Unerwartetes Ende im Protobuf-Varint")
+            raise EOFError(L("Unexpected end of Protobuf integer", "Unerwartetes Ende im Protobuf-Varint"))
         b = buf[pos]
         pos += 1
         val |= (b & 0x7F) << shift
         if not (b & 0x80):
             return val, pos
         shift += 7
-    raise ValueError("Protobuf-Varint überschreitet 10 Bytes")
+    raise ValueError(L("Protobuf integer exceeds 10 bytes", "Protobuf-Varint überschreitet 10 Bytes"))
 
 
 def _pb_iter_fields(buf: bytes, start: int, end: int, max_fields: int = 200_000) -> Iterable[Tuple[int, int, Any]]:
@@ -4450,33 +4452,33 @@ def _pb_iter_fields(buf: bytes, start: int, end: int, max_fields: int = 200_000)
     while pos < end:
         count += 1
         if count > max_fields:
-            raise ScanLimitError("Protobuf-Feldlimit überschritten")
+            raise ScanLimitError(L("Protobuf field limit exceeded", "Protobuf-Feldlimit überschritten"))
         tag, pos = _pb_read_varint(buf, pos, end)
         field_num = tag >> 3
         wire_type = tag & 7
         if field_num == 0:
-            raise ValueError("Ungültige Protobuf-Feldnummer 0")
+            raise ValueError(L("Invalid Protobuf field number 0", "Ungültige Protobuf-Feldnummer 0"))
         if wire_type == 0:
             val, pos = _pb_read_varint(buf, pos, end)
             yield field_num, 0, val
         elif wire_type == 1:
             if pos + 8 > end:
-                raise EOFError("Unerwartetes Ende in 64-Bit-Feld")
+                raise EOFError(L("Unexpected end of 64-bit field", "Unerwartetes Ende in 64-Bit-Feld"))
             yield field_num, 1, buf[pos:pos + 8]
             pos += 8
         elif wire_type == 2:
             length, pos = _pb_read_varint(buf, pos, end)
             if pos + length > end:
-                raise EOFError("Unerwartetes Ende in längenbegrenztem Feld")
+                raise EOFError(L("Unexpected end of length-delimited field", "Unerwartetes Ende in längenbegrenztem Feld"))
             yield field_num, 2, (pos, pos + length)
             pos += length
         elif wire_type == 5:
             if pos + 4 > end:
-                raise EOFError("Unerwartetes Ende in 32-Bit-Feld")
+                raise EOFError(L("Unexpected end of 32-bit field", "Unerwartetes Ende in 32-Bit-Feld"))
             yield field_num, 5, buf[pos:pos + 4]
             pos += 4
         else:
-            raise ValueError(f"Nicht unterstützter Protobuf-Wire-Typ {wire_type}")
+            raise ValueError(L(f"Unsupported Protobuf wire type {wire_type}", f"Nicht unterstützter Protobuf-Wire-Typ {wire_type}"))
 
 
 def _check_onnx_external_location(loc: str, base_dir: str, tensor_name: str, findings: List[RuleFinding]) -> None:
@@ -4582,8 +4584,8 @@ def _pb_stream_varint(reader: SafeFileReader, pos: int, end: int) -> Tuple[int, 
             return val, pos + idx + 1
         shift += 7
     if len(chunk) < 10:
-        raise EOFError("Unerwartetes Ende im Protobuf-Varint")
-    raise ValueError("Protobuf-Varint überschreitet 10 Bytes")
+        raise EOFError(L("Unexpected end of Protobuf integer", "Unerwartetes Ende im Protobuf-Varint"))
+    raise ValueError(L("Protobuf integer exceeds 10 bytes", "Protobuf-Varint überschreitet 10 Bytes"))
 
 
 def _pb_stream_iter_fields(
@@ -4595,33 +4597,33 @@ def _pb_stream_iter_fields(
     while pos < end:
         count += 1
         if count > max_fields:
-            raise ScanLimitError("Protobuf-Feldlimit überschritten")
+            raise ScanLimitError(L("Protobuf field limit exceeded", "Protobuf-Feldlimit überschritten"))
         tag, pos = _pb_stream_varint(reader, pos, end)
         field_num = tag >> 3
         wire_type = tag & 7
         if field_num == 0:
-            raise ValueError("Ungültige Protobuf-Feldnummer 0")
+            raise ValueError(L("Invalid Protobuf field number 0", "Ungültige Protobuf-Feldnummer 0"))
         if wire_type == 0:
             val, pos = _pb_stream_varint(reader, pos, end)
             yield field_num, 0, val
         elif wire_type == 1:
             if pos + 8 > end:
-                raise EOFError("Unerwartetes Ende in 64-Bit-Feld")
+                raise EOFError(L("Unexpected end of 64-bit field", "Unerwartetes Ende in 64-Bit-Feld"))
             yield field_num, 1, None
             pos += 8
         elif wire_type == 2:
             length, pos = _pb_stream_varint(reader, pos, end)
             if pos + length > end:
-                raise EOFError("Unerwartetes Ende in längenbegrenztem Feld")
+                raise EOFError(L("Unexpected end of length-delimited field", "Unerwartetes Ende in längenbegrenztem Feld"))
             yield field_num, 2, (pos, pos + length)
             pos += length
         elif wire_type == 5:
             if pos + 4 > end:
-                raise EOFError("Unerwartetes Ende in 32-Bit-Feld")
+                raise EOFError(L("Unexpected end of 32-bit field", "Unerwartetes Ende in 32-Bit-Feld"))
             yield field_num, 5, None
             pos += 4
         else:
-            raise ValueError(f"Nicht unterstützter Protobuf-Wire-Typ {wire_type}")
+            raise ValueError(L(f"Unsupported Protobuf wire type {wire_type}", f"Nicht unterstützter Protobuf-Wire-Typ {wire_type}"))
 
 
 def _inspect_onnx_tensor_stream(
@@ -4991,7 +4993,7 @@ def scan_hdf5(
                     region="hdf5_userblock",
                     offset=0,
                     laenge=found_off,
-                    beleg=f"{fmt_bytes(found_off)} vor HDF5-Signatur ({'; '.join(ub.verified_execs + ub.yara_hits) or ub.first_desc})",
+                    beleg=L(f"{fmt_bytes(found_off)} before the HDF5 signature ({'; '.join(ub.verified_execs + ub.yara_hits) or ub.first_desc})", f"{fmt_bytes(found_off)} vor HDF5-Signatur ({'; '.join(ub.verified_execs + ub.yara_hits) or ub.first_desc})"),
                     bedeutung=L("The area before the HDF5 header can hide programs or scripts.", "Ein HDF5-Userblock vor dem eigentlichen Container kann fremde Programme oder Skripte verstecken."),
                     aktion=L("Inspect this file before opening.", "Datei prüfen und nicht ungeprüft öffnen."),
                 ))
@@ -5914,9 +5916,9 @@ def discover_local_volumes() -> Tuple[List[Tuple[str, str]], List[str]]:
         except Exception as exc:
             notes.append(L(f"Windows drive discovery limited ({exc})", f"Windows-Laufwerkserkennung eingeschränkt ({exc})"))
             sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
-            vols.append(("Systemlaufwerk", sys_drive))
+            vols.append((L("System drive", "Systemlaufwerk"), sys_drive))
     elif sys.platform == "darwin":
-        vols.append(("Startvolume", "/"))
+        vols.append((L("Startup volume", "Startvolume"), "/"))
         try:
             root_dev = os.stat("/").st_dev
             if os.path.isdir("/Volumes"):
@@ -6464,6 +6466,7 @@ def scan_ollama_stores(
                             tpl_results.append({
                                 "modell": model_name,
                                 "art": kind,
+                                "store_root": os.path.normcase(os.path.abspath(store)),
                                 "sha256": "" if clipped else t_sha[:16],
                                 "unvollstaendig": clipped or len(text) > MAX_TEMPLATE_CHARS,
                                 "verdaechtig": t_strong,
@@ -6476,6 +6479,7 @@ def scan_ollama_stores(
                         tpl_results.append({
                             "modell": model_name,
                             "art": "tensor_info",
+                            "store_root": os.path.normcase(os.path.abspath(store)),
                             "verdaechtig": [],
                             "hinweise": [L(f"Modern Ollama format with {tensor_layer_count} tensor layers", f"Neueres Ollama-Format mit {tensor_layer_count} Tensor-Layern (kein klassisches Einzel-GGUF)")],
                             "regeln": [],
@@ -7216,7 +7220,7 @@ class TerminalUI:
             (L("Rules", "Regeln"), rule_ids),
             (L("Evidence", "Beleg"), belege or "-"),
             (L("Meaning", "Bedeutung"), bedeutung),
-            (L("Origin", "Herkunft"), herk),
+            (L("Origin", "Herkunft"), escape_terminal(herk)),
             (L("Next step", "Aktion"), aktion),
         ]
         self._box(f"{tr_sev(sev)} {self.dot} {truncate_middle(str(res.get('datei', '')), 48)}", rows, border_code=bcode)
@@ -7457,8 +7461,7 @@ def _missing_target(paths: Sequence[str], results: Sequence[Dict[str, Any]], lay
         base = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
         if any(f == base or f.startswith(os.path.join(base, "")) for f in checked):
             continue
-        if layers and any(os.path.isdir(os.path.join(base, sub, name))
-                          for name in ("manifests", "manifests-v2") for sub in ("", "models")):
+        if any(layer.get("store_root") in (base, os.path.join(base, "models")) for layer in layers):
             continue
         return True
     return False
@@ -7707,6 +7710,7 @@ def localize_json_report(data: Dict[str, Any]) -> Dict[str, Any]:
                 "model": o.get("modell", ""),
                 "incomplete": bool(o.get("unvollstaendig")),
                 "kind": o.get("art", ""),
+                "store_root": o.get("store_root", ""),
                 "sha256": o.get("sha256", ""),
                 "suspicious": o.get("verdaechtig", []),
                 "notes": o.get("hinweise", []),
@@ -7767,6 +7771,13 @@ def localize_json_report(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _report_json(data: Dict[str, Any]) -> str:
+    """Keep normal Unicode readable while escaping invisible direction and tag controls."""
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    return re.sub(r"[\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f\ud800-\udfff]",
+                  lambda m: json.dumps(m.group(), ensure_ascii=True)[1:-1], text)
+
+
 def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[str]) -> None:
     """Write report atomically via temp file + os.replace; never overwrite a scanned file."""
     abs_target = os.path.abspath(os.path.expanduser(target_path))
@@ -7779,7 +7790,8 @@ def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[st
             prefix = previous.read_at(0, 4096)
         prior_json = prefix.startswith(b'{\n  "schema_version":') and b'": "gguf_check.py ' in prefix[:240]
         prior_html = prefix.lower().startswith(b"<!doctype html") and b"<title>gguf-check" in prefix.lower()
-        if not (prior_json or prior_html):
+        is_html = content.startswith("<!DOCTYPE html>")
+        if not (prior_html if is_html else prior_json):
             raise ValueError(L("Choose a new report filename.", "Bitte einen neuen Berichtsnamen wählen."))
     if real_target in scanned_realpaths:
         raise ValueError(L(f"Report path collides with a scanned input file: {target_path}", f"Berichtsziel kollidiert mit einer geprüften Eingabedatei: {target_path}"))
@@ -7806,11 +7818,25 @@ def render_html_report(data: Dict[str, Any]) -> str:
         rules = layer.get("regeln", [])
         top = max(rules, key=lambda rule: rule["score"], default={})
         results.append({"datei": layer["modell"], "format": "Ollama", "regeln": rules,
+                        "hinweise": layer.get("hinweise", []),
                         "schweregrad": top.get("schweregrad", "UNKLAR" if layer.get("unvollstaendig") else "OK"), "risiko_score": top.get("score", 0)})
-    sevs = data.get("zusammenfassung", {}).get("schweregrade", {})
+    sevs = collections.Counter(r.get("schweregrad", r.get("status", "OK")) for r in results)
     stat_d = data.get("statistik", {})
     host_d = data.get("system_pruefungen", [])
 
+    incomplete = sevs["UNKLAR"] + sevs["FEHLER"] + sum(h["status"] == "FEHLER" for h in host_d)
+    partial = (incomplete or stat_d.get("uebersprungen_rechte") or stat_d.get("uebersprungen_cloud")
+               or stat_d.get("abgebrochen") or stat_d.get("exitcode") == 2
+               or any(o.get("unvollstaendig") for o in data.get("ollama_vorlagen", [])))
+    headline = ""
+    if partial:
+        headline = L("Scan incomplete. Review the details below.", "Prüfung unvollständig. Bitte die Details unten prüfen.")
+    elif any(h["status"] == "TREFFER" for h in host_d):
+        headline = L("Review system alerts below.", "Bitte die Systemtreffer unten prüfen.")
+    elif not results:
+        headline = L("No files checked.", "Keine Dateien geprüft.")
+    elif not (sevs["AUFFÄLLIG"] or sevs["KRITISCH"]):
+        headline = L("No suspicious or critical file findings.", "Keine auffälligen oder kritischen Dateibefunde.")
     cards_html: List[str] = []
     for r in results:
         sv = r.get("schweregrad", r.get("status", "OK"))
@@ -7837,13 +7863,14 @@ def render_html_report(data: Dict[str, Any]) -> str:
         prov = (r.get("herkunft") or {}).get("anbieter", L("unknown", "unbekannt"))
         cov = ", ".join(f"{tr_cov_key(k)}: {tr_cov_val(str(v))}" for k, v in (r.get("abdeckung") or {}).items())
         detail_rules = "<br>".join(f"[{e(rl['id'])}] {e(rl['titel'])}: {e(rl['beleg'])}" for rl in r.get("regeln", []))
+        notes = "<br>".join(e(note) for note in r.get("hinweise", []))
         rows_html.append(
             f'<tr><td><span class="pill {pcls}">{e(tr_sev(sv))}</span></td>'
             f'<td><code>{e(r.get("datei", ""))}</code>'
             + (
                 f'<details><summary>Details ({len(r.get("regeln", []))} {L("rules", "Regeln")})</summary>'
-                f'<p>{detail_rules}</p><p><small>{L("Coverage", "Abdeckung")}: {e(cov)}</small></p></details>'
-                if detail_rules or cov
+                f'<p>{detail_rules}</p><p>{notes}</p><p><small>{L("Coverage", "Abdeckung")}: {e(cov)}</small></p></details>'
+                if detail_rules or cov or notes
                 else ""
             )
             + f'</td><td>{e(tr_fmt(str(r.get("format", ""))))}</td>'
@@ -7853,7 +7880,7 @@ def render_html_report(data: Dict[str, Any]) -> str:
 
     host_rows = "".join(
         f'<tr><td><b>{e(h["titel"])}</b></td><td>{e(h["plattform"])}</td>'
-        f'<td><span class="pill {"crit" if h["status"] == "TREFFER" else ("info" if h["status"] == "HINWEIS" else "ok")}">{e(tr_host_status(h["status"]))}</span></td>'
+        f'<td><span class="pill {"crit" if h["status"] == "TREFFER" else {"HINWEIS":"info", "FERTIG":"ok"}.get(h["status"], "unk")}">{e(tr_host_status(h["status"]))}</span></td>'
         f'<td>{e(h["details"])}</td></tr>'
         for h in host_d
     )
@@ -7906,11 +7933,13 @@ footer {{ color:var(--muted); font-size:12px; margin-top:24px; border-top:1px so
   <div class="kpi"><b>{e(fmt_int(len(results)))}</b><span>{L("Scanned Files", "Geprüfte Dateien")}</span></div>
   <div class="kpi"><b>{e(fmt_int(sevs.get("OK", 0)))}</b><span>OK</span></div>
   <div class="kpi"><b>{e(fmt_int(sevs.get("AUFFÄLLIG", 0) + sevs.get("KRITISCH", 0)))}</b><span>{L("Suspicious / Critical", "Auffällig / Kritisch")}</span></div>
+  <div class="kpi"><b>{e(fmt_int(incomplete))}</b><span>{L("Unclear / Error", "Unklar / Fehler")}</span></div>
   <div class="kpi"><b>{e(fmt_size(int(stat_d.get("modell_bytes_gesamt", 0))))}</b><span>{L("Total Model Size", "Modellgröße gesamt")}</span></div>
   <div class="kpi"><b>{e(fmt_size(int(stat_d.get("physisch_gelesene_bytes", 0))))}</b><span>{L("Physically Read", "Physisch gelesen")}</span></div>
   <div class="kpi"><b>{e(fmt_secs(float(stat_d.get("dauer_sekunden", 0.0))))}</b><span>{L("Duration", "Laufzeit")}</span></div>
 </div>
-{f"<h2>{L('Findings', 'Befundkarten')}</h2>" + "".join(cards_html) if cards_html else f"<p><strong>{L('No suspicious or critical file findings.', 'Keine auffälligen oder kritischen Dateibefunde.')}</strong></p>"}
+{f"<p><strong>{e(headline)}</strong></p>" if headline else ""}
+{f"<h2>{L('Findings', 'Befundkarten')}</h2>" + "".join(cards_html) if cards_html else ""}
 <h2>{L("System & Runner Checks", "System- und Runner-Prüfungen")}</h2>
 <table><thead><tr><th>{L("Check", "Prüfung")}</th><th>{L("Platform", "Plattform")}</th><th>Status</th><th>Details</th></tr></thead><tbody>{host_rows or f'<tr><td colspan="4">{L("No host checks executed.", "Keine Systemprüfungen ausgeführt.")}</td></tr>'}</tbody></table>
 <h2>{L("All Scanned Files", "Alle geprüften Dateien")}</h2>
@@ -8212,6 +8241,9 @@ def _tui_style(text: str, code: str, use_color: bool) -> str:
     return f"\x1b[{code}m{text}\x1b[0m"
 
 
+_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def _tui_clip_pad(text: str, width: int) -> str:
     """Clip ANSI-styled string to exact visual cell width and right-pad with spaces."""
     if width <= 0:
@@ -8223,7 +8255,7 @@ def _tui_clip_pad(text: str, width: int) -> str:
     has_ansi = False
     while i < n and used < width:
         if text[i] == "\x1b" and i + 1 < n and text[i + 1] == "[":
-            m = ANSI_RE.match(text, i)
+            m = _SGR_RE.match(text, i)
             if m:
                 out.append(m.group(0))
                 has_ansi = True
@@ -8231,6 +8263,8 @@ def _tui_clip_pad(text: str, width: int) -> str:
                 continue
         ch = text[i]
         i += 1
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            continue
         if unicodedata.combining(ch):
             out.append(ch)
             continue
@@ -9136,6 +9170,8 @@ class GGUFCheckTUI:
                             if not self.scan_interrupted
                             else L("Scan cancelled - partial results ready.", "Scan abgebrochen - Teilergebnisse bereit.")
                         )
+                        if self.exit_code == 2:
+                            msg = L("Scan incomplete. Review the results.", "Prüfung unvollständig. Bitte Ergebnisse prüfen.")
                         self.set_toast(msg, 4.5)
                 self.screen = "results"
                 self.res_sel = 0
@@ -9256,7 +9292,7 @@ class GGUFCheckTUI:
                 written.append(self._disp_path(hp))
             if self.exp_json:
                 jp = base if base.lower().endswith(".json") else (base + ".json")
-                _atomic_write_text(jp, json.dumps(localize_json_report(rep), ensure_ascii=False, indent=2) + "\n", self.scanned_realpaths)
+                _atomic_write_text(jp, _report_json(localize_json_report(rep)) + "\n", self.scanned_realpaths)
                 written.append(self._disp_path(jp))
             self.exp_message = L("Saved: ", "Gespeichert: ") + ", ".join(written)
             self.exp_is_error = False
@@ -9756,6 +9792,14 @@ class GGUFCheckTUI:
                 "← System  ↑/↓ Feld  Space Umschalten  Enter Speichern  n Neu  q Beenden",
             )
 
+        if self.screen == "wizard" and self.scan_done and not self.wizard_editing:
+            footer_hint = L("Arrows Select  Enter Start  Tab Edit  ] Results  ? Help  q Quit",
+                            "Pfeile Auswahl  Enter Start  Tab Ändern  ] Ergebnisse  ? Hilfe  q Beenden")
+        if self.screen == "results" and cols <= 90:
+            footer_hint = L("↑/↓ Select  Tab Scroll  Enter Zoom  f Filter  / Search  → System  q Quit",
+                            "↑/↓ Datei  Tab Scroll  Enter Zoom  f Filter  / Suche  → System  q Beenden")
+        self._click_targets = [(x, y, min(end, cols), min(bottom, rows), kind, arg)
+                               for x, y, end, bottom, kind, arg in self._click_targets if x <= cols and y <= rows]
         while len(body) < body_h:
             body.append(" " * cols)
         body = body[:body_h]
@@ -9776,12 +9820,12 @@ class GGUFCheckTUI:
         return [_tui_clip_pad(ln, cols) for ln in frame[:rows]]
 
     def _render_header(self, cols: int) -> List[str]:
-        title = self._c(f" GGUF-Check {VERSION.split()[0]} ", "30;46;1")
+        title = self._c(" GGUF-Check " if cols <= 90 else f" GGUF-Check {VERSION.split()[0]} ", "30;46;1")
         tabs = [
             ("wizard", L("1 Start", "1 Start")),
             ("live", L("2 Scan", "2 Scan")),
             ("results", L("3 Findings", "3 Befunde")),
-            ("system", L("4 System", "4 System")),
+            ("system", "4 System !" if any(self._system_counts()) else "4 System"),
             ("export", L("5 Export", "5 Export")),
         ]
         tab_parts: List[str] = []
@@ -9811,7 +9855,7 @@ class GGUFCheckTUI:
         max_host = max(6, min(18, cols - cell_width(left_s) - cell_width(safe_os_name()) - 6))
         right_tag = self._c(f"{safe_os_name()} · {truncate_middle(safe_hostname(), max_host)}", "90")
         gap = max(1, cols - cell_width(left_s) - cell_width(right_tag) - 1)
-        row1 = left_s + (" " * gap) + right_tag
+        row1 = left_s + (" " * gap) + right_tag if cell_width(left_s) + cell_width(right_tag) < cols else left_s
         sep = self._c(("─" if self.use_unicode else "-") * cols, "90")
         return [_tui_clip_pad(row1, cols), sep]
 
@@ -9964,8 +10008,8 @@ class GGUFCheckTUI:
         )
 
         sel_st = (self.wizard_idx == 5)
-        st_l1 = self._c(L("Verify all 15 detectors safely (~1 s)", "15 sichere Offline-Tests starten (~1 s)"), "1" if sel_st else "90")
-        st_l2 = self._c(L(" ▶ Run self-test  [Enter] ", " ▶ Selbsttest starten  [Enter] "), "30;42;1") if sel_st else self._c(L("100% offline · Never touches your files", "100 % offline · Rührt eigene Dateien nie an"), "90")
+        st_l1 = self._c(L("Check 15 samples offline", "15 Beispiele offline prüfen"), "1" if sel_st else "90")
+        st_l2 = self._c(L(" ▶ Run self-test  [Enter] ", " ▶ Selbsttest starten  [Enter] "), "30;42;1") if sel_st else self._c(L("No access to your model files", "Ohne Zugriff auf deine Modelle"), "90")
         st_body = [st_l1, st_l2] if h_bot == 4 else [st_l1, "", st_l2]
         self._click_targets.append((wl + 2, y_bot, cols, y_bot + h_bot - 1, "wizard_card", 5))
         c_st = _tui_panel(
@@ -9981,7 +10025,10 @@ class GGUFCheckTUI:
         opt1 = f"[{'x' if self.opt_group_tensors else ' '}] " + L("Group Ollama (g)", "Ollama gruppieren (g)")
         opt2 = L(f"Workers: {self.workers} (-/+)", f"Worker: {self.workers} (-/+)")
         opt3 = f"[{'x' if self.opt_auto_export else ' '}] " + L("Auto-export (a)", "Auto-Export (a)")
-        safe_badge = self._c(L("✓ Read-only · Cloud-safe", "✓ Rein lesend · Cloud-geschützt"), "32")
+        safe_badge = self._c(L("✓ Read-only", "✓ Nur lesen"), "32")
+        if cols <= 90:
+            opt1 = opt1.split("]")[0] + "] Ollama (g)"
+            opt2 = f"± {self.workers} " + L("workers", "Worker")
         self._click_targets.append((2, y_opt, 2 + cell_width(opt1), y_opt, "opt_group", None))
         ox2 = 2 + cell_width(opt1) + 3
         self._click_targets.append((ox2, y_opt, ox2 + cell_width(opt2), y_opt, "opt_workers", None))
@@ -10104,6 +10151,17 @@ class GGUFCheckTUI:
         )
         return top_box + bot_box
 
+    def _system_counts(self) -> Tuple[int, int, int]:
+        alerts = sum(bool(o.get("verdaechtig")) for o in self.ollama_tpls)
+        hits = sum(h.status == "TREFFER" for h in self.host_checks)
+        errors = sum(h.status == "FEHLER" for h in self.host_checks)
+        errors += sum(bool(o.get("unvollstaendig")) for o in self.ollama_tpls)
+        return alerts, hits, errors
+
+    @staticmethod
+    def _sampled(row: Dict[str, Any]) -> bool:
+        return any(str(v).startswith("Stichprobe") for v in row.get("abdeckung", {}).values())
+
     def _render_results(self, cols: int, height: int) -> List[str]:
         cnt = self._severity_counts()
         vis = self.visible_results()
@@ -10121,6 +10179,18 @@ class GGUFCheckTUI:
             ("hints", f"{L('Info', 'Hinweis')} ({cnt.get('HINWEIS', 0)})"),
             ("unclear", f"{L('Unclear', 'Unklar')} ({cnt.get('UNKLAR', 0) + cnt.get('FEHLER', 0)})"),
         ]
+        notices: List[str] = []
+        ol, host, errors = self._system_counts()
+        if ol or host or errors:
+            notices.append(L(f"Step 4: alerts in Ollama {ol}, system {host} · incomplete checks {errors}",
+                             f"Schritt 4: Treffer in Ollama {ol}, System {host} · unvollständig {errors}"))
+            f_pills[1] = ("alerts", L(f"File alerts ({alerts_n})", f"Dateitreffer ({alerts_n})"))
+        stats = self.disc_stats
+        if self.exit_code == 2 or stats.skipped_permission or stats.skipped_cloud or (not self.results and stats.skipped_special):
+            notices.append(L(f"Exit {self.exit_code} · No access {stats.skipped_permission} · Cloud {stats.skipped_cloud} · Special {stats.skipped_special}",
+                             f"Exit {self.exit_code} · Kein Zugriff {stats.skipped_permission} · Cloud {stats.skipped_cloud} · Sonstige {stats.skipped_special}"))
+        if cols <= 90:
+            f_pills[2] = ("hints", f"Info ({cnt.get('HINWEIS', 0)})")
         rib_parts: List[str] = []
         rx = 2
         for fkey, flbl in f_pills:
@@ -10142,14 +10212,21 @@ class GGUFCheckTUI:
             s_box = self._c(L(" / Search ", " / Suche "), "90")
 
         next_btn_txt = L(" Next: System → ", " Weiter: System → ")
+        if cols <= 90:
+            next_btn_txt = " System → "
+            if not self.res_search_active and not self.res_search:
+                s_box = " / "
         next_btn = self._c(next_btn_txt, "30;46;1")
         left_rib = " " + " ".join(rib_parts) + "  " + s_box
+        if cell_width(left_rib) + cell_width(next_btn) >= cols:
+            left_rib = _tui_clip_pad(left_rib, cols - cell_width(next_btn) - 1)
         gap_r = max(1, cols - cell_width(left_rib) - cell_width(next_btn) - 1)
         nx_x = cell_width(left_rib) + gap_r + 1
         self._click_targets.append((nx_x, 3, nx_x + cell_width(next_btn_txt) - 1, 3, "tab", "system"))
         ribbon = left_rib + (" " * gap_r) + next_btn
 
-        body_h = max(6, height - 1)
+        top_rows = [_tui_clip_pad(ribbon, cols)] + [_tui_clip_pad(self._c(" " + n, "33;1"), cols) for n in notices]
+        body_h = max(6, height - len(top_rows))
 
         if self.res_zoom and selected is not None:
             det_lines = self._format_inspector_lines(selected, cols - 4)
@@ -10160,7 +10237,7 @@ class GGUFCheckTUI:
                 det_lines[self.detail_scroll:], cols, body_h, active=True,
                 border_color="96;1", use_color=self.use_color, use_unicode=self.use_unicode,
             )
-            return [_tui_clip_pad(ribbon, cols)] + box
+            return top_rows + box
 
         wide = cols >= 92
         left_w = max(36, int(cols * 0.46)) if wide else cols
@@ -10176,7 +10253,13 @@ class GGUFCheckTUI:
 
         list_lines: List[str] = []
         if not vis:
-            list_lines.append(self._c(L("No files match this filter.", "Keine Dateien für diesen Filter."), "90"))
+            if self.results:
+                empty = L("No files match this filter.", "Keine Dateien für diesen Filter.")
+            elif self.ollama_tpls:
+                empty = L("No separate file results. See Ollama in step 4.", "Keine einzelnen Dateien. Ollama steht in Schritt 4.")
+            else:
+                empty = L("No files checked. Check the path and read access.", "Keine Dateien geprüft. Pfad und Leserechte prüfen.")
+            list_lines.append(self._c(empty, "90"))
         else:
             for offset in range(inner_rows):
                 idx = self.res_scroll + offset
@@ -10187,6 +10270,8 @@ class GGUFCheckTUI:
                 is_sel = (idx == self.res_sel)
                 ptr = self._c("▶", "96;1") if is_sel else " "
                 pill = self._sev_pill(sv, compact=True)
+                if sv == "OK" and self._sampled(r):
+                    pill = self._c("  OK* ", "36")
                 sc = r.get("risiko_score")
                 sc_s = f"{sc:3d}" if isinstance(sc, int) and sc > 0 else "  -"
                 sz = fmt_size(int(r.get("groesse", 0)))
@@ -10197,7 +10282,7 @@ class GGUFCheckTUI:
                 if is_sel:
                     row_txt = self._c(strip_ansi(row_txt), "97;44;1")
                 list_lines.append(row_txt)
-                screen_y = 4 + 1 + offset
+                screen_y = 4 + len(top_rows) + offset
                 self._click_targets.append((2, screen_y, left_w - 1, screen_y, "res_row", idx))
 
         sort_lbl = {"risk": L("Risk", "Risiko"), "size": L("Size", "Größe"), "name": L("Name", "Name")}[self.res_sort]
@@ -10208,7 +10293,8 @@ class GGUFCheckTUI:
         )
 
         if selected is None:
-            det_lines = [self._c(L("Select a file on the left.", "Links eine Datei auswählen."), "90")]
+            det_lines = [L("Adjust the filter to see files.", "Filter ändern, um Dateien zu sehen.") if self.results
+                         else L("Press n for a new scan.", "Mit n eine neue Prüfung starten.")]
             det_bcol = "90"
         else:
             det_lines = self._format_inspector_lines(selected, right_w - 4)
@@ -10224,7 +10310,7 @@ class GGUFCheckTUI:
         )
 
         panes = _tui_hstack(left_box, right_box, gap=1) if wide else (left_box + right_box)
-        return [_tui_clip_pad(ribbon, cols)] + panes
+        return top_rows + panes
 
     def _format_inspector_lines(self, r: Dict[str, Any], max_w: int) -> List[str]:
         max_w = max(24, max_w)
@@ -10235,6 +10321,8 @@ class GGUFCheckTUI:
             f"{self._sev_pill(sv)}  {self._c(hdr_path, '1')}",
             "",
         ]
+        if self._sampled(r):
+            lines[1] = self._c(L("Sample only. Some areas were not read.", "Stichprobe. Nur Teile der Datei gelesen."), "36;1")
         if isinstance(sc, int) and sc > 0:
             filled = max(0, min(10, int(round(sc / 10.0))))
             bf, be = ("█", "░") if self.use_unicode else ("#", ".")
@@ -10243,7 +10331,7 @@ class GGUFCheckTUI:
             lines.append(f"{L('Risk:', 'Risiko:'):<10} [{bar}] {self._c(f'{sc}/100', bcol)}")
 
         prov = r.get("herkunft") or {}
-        prov_name = str(prov.get("anbieter", L("unknown", "unbekannt")))
+        prov_name = escape_terminal(prov.get("anbieter", L("unknown", "unbekannt")))
         lines.append(
             f"{L('File:', 'Datei:'):<10} {tr_fmt(str(r.get('format', '?')))} · {fmt_size(int(r.get('groesse', 0)))} · "
             f"{L('read', 'gelesen')} {fmt_size(int(r.get('gelesene_bytes', 0)))}"
@@ -10304,19 +10392,20 @@ class GGUFCheckTUI:
         for hc in self.host_checks:
             st_col = "97;41;1" if hc.status == "TREFFER" else ("36;1" if hc.status == "HINWEIS" else ("32" if hc.status == "FERTIG" else "90"))
             st_lbl = f"[{tr_host_status(hc.status)}]".ljust(10)
-            lines.append(f"  {self._c(st_lbl, st_col)} {hc.titel:<34} {escape_terminal(hc.details, max(16, cols - 52))}")
+            lines.append(f"  {self._c(st_lbl, st_col)} {escape_terminal(hc.titel, cols - 18)}")
+            lines.extend("    " + line for line in _wrap_cells(hc.details, cols - 9))
 
         lines.append("")
         lines.append(self._c(L("Ollama Manifests & Templates", "Ollama-Manifeste & Vorlagen"), "96;1"))
         if not self.ollama_tpls:
             lines.append(self._c(L("  No Ollama manifests found in scan scope.", "  Keine Ollama-Manifeste im Suchbereich."), "90"))
-        for ot in self.ollama_tpls[:20]:
+        for ot in self.ollama_tpls:
             bad = bool(ot.get("verdaechtig"))
             st = self._c(f"[{tr_sev('AUFFÄLLIG')}]", "31;1") if bad else self._c("[OK]", "32")
             if ot.get("unvollstaendig") and not bad:
                 st = self._c(f"[{tr_sev('UNKLAR')}]", "35")
             extra = ", ".join(ot.get("verdaechtig") or ot.get("hinweise") or [L("clean", "unauffällig")])
-            lines.append(f"  {st:<12} {escape_terminal(ot.get('modell', '?'))} ({ot.get('art', '')}): {escape_terminal(extra, max(16, cols - 44))}")
+            lines.append(f"  {st:<12} {escape_terminal(ot.get('modell', '?'))} ({escape_terminal(ot.get('art', ''))}): {escape_terminal(extra, max(16, cols - 44))}")
 
         lines.append("")
         lines.append(self._c(L("Model Origin Summary", "Herkunft der Modelle"), "96;1"))
@@ -10405,22 +10494,22 @@ class GGUFCheckTUI:
         mh = min(19, rows - 4)
         hlines = [
             self._c(L("Workflow Navigation", "Workflow-Navigation"), "96;1"),
-            L("  ← / →       Move between Findings, System & Export (also [ / ])", "  ← / →       Zwischen Befunde, System & Export wechseln (auch [ / ])"),
+            L("  ← / →       Findings, System, Export (also [ / ])", "  ← / →       Befunde, System, Export (auch [ / ])"),
             L("  1..5        Jump directly to any step in the top bar", "  1..5        Direkt zu einem Schritt oben springen"),
             L("  ? / q       Toggle this help / Quit cleanly (or cancel scan)", "  ? / q       Hilfe öffnen/schließen / Sauber beenden"),
             "",
             self._c(L("Start Screen (Card Grid)", "Start-Screen (Karten)"), "96;1"),
-            L("  ←/→/↑/↓     Move across Only, Standard, Deep, Custom, HF, Self-Test", "  ←/→/↑/↓     Zwischen Only, Standard, Deep, Pfad, HF, Selbsttest"),
-            L("  Enter / Tab Start selected card / Edit Custom path or HF repo", "  Enter / Tab Karte starten / Eigenen Pfad oder HF-Repo bearbeiten"),
+            L("  ←/→/↑/↓     Select a card", "  ←/→/↑/↓     Karte auswählen"),
+            L("  Enter / Tab Start / Edit path or repository", "  Enter / Tab Starten / Pfad oder Repo bearbeiten"),
             L("  g / - + / a Toggle Ollama grouping, workers, or auto-export", "  g / - + / a Ollama-Gruppen, Worker oder Auto-Export ändern"),
             "",
             self._c(L("Findings Inspector (Step 3)", "Befund-Inspektor (Schritt 3)"), "96;1"),
-            L("  ↑/↓ / Tab   Select file / Toggle inspector scroll (mouse supported)", "  ↑/↓ / Tab   Datei wählen / Inspektor scrollen (auch per Maus)"),
+            L("  ↑/↓ / Tab   Select file / Scroll details", "  ↑/↓ / Tab   Datei wählen / Details scrollen"),
             L("  Enter / z   Fullscreen zoom on selected finding", "  Enter / z   Vollbild-Zoom für den ausgewählten Befund"),
             L("  f / ! / /   Cycle risk filter / Alerts only / Live search", "  f / ! / /   Filter wechseln / Nur Treffer / Live-Suche"),
-            L("  g / s / e   Group Ollama layers / Sort / Export report", "  g / s / e   Ollama gruppieren / Sortieren / Bericht exportieren"),
+            L("  g / s / e   Group Ollama layers / Sort / Export report", "  g / s / e   Ollama gruppieren / Sortieren / Export"),
             "",
-            self._c(L("Press any key (Esc / Enter / ?) to close.", "Esc, Enter oder ? schließt dieses Fenster."), "90"),
+            self._c(L("Press any key (Esc / Enter / ?) to close.", "Beliebige Taste zum Schließen."), "90"),
         ]
         modal = _tui_panel(
             L("Help & Shortcuts", "Hilfe & Tastenkürzel"),
@@ -10681,7 +10770,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.self_test:
             code = run_self_test(ui)
             if args.json:
-                payload = json.dumps({"self_test": {"passed": code == 0}, "exit_code": code}) + "\n"
+                payload = _report_json({"schema_version": SCHEMA_VERSION, "tool": "gguf_check.py " + VERSION,
+                                        "self_test": {"passed": code == 0}, "exit_code": code}) + "\n"
                 if args.json == "-":
                     sys.stdout.write(payload)
                 else:
@@ -11017,7 +11107,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
         if args.json:
-            json_text = json.dumps(localize_json_report(report_data), ensure_ascii=False, indent=2)
+            json_text = _report_json(localize_json_report(report_data))
             if args.json == "-":
                 sys.stdout.write(json_text + "\n")
                 sys.stdout.flush()
