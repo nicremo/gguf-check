@@ -4628,23 +4628,24 @@ def _zip_member(zf: zipfile.ZipFile, entry: zipfile.ZipInfo, remaining: int,
         raise zipfile.BadZipFile(L("Member exceeds limits or uses unsupported compression",
                                    "Eintrag zu groß oder Kompression nicht unterstützt"))
     # ZipExtFile otherwise silently clips output to the untrusted declared size.
-    probe = copy.copy(entry)
     if entry.compress_type == zipfile.ZIP_BZIP2:
-        # ZipExtFile does not cap BZIP2 expansion. Read its compressed bytes as
-        # stored data, then verify the CRC on the bounded decompressed result.
+        # ZipExtFile does not cap BZIP2 expansion. Let zipfile validate the local header,
+        # then read the compressed bytes directly and bound the expansion here.
         if entry.compress_size > MAX_ARCHIVE_MEMBER_BYTES:
             raise ScanLimitError("ZIP compressed member limit")
-        probe.compress_type = zipfile.ZIP_STORED
-        probe.file_size = entry.compress_size
-        del probe.CRC
-        with zf.open(probe) as member:
-            raw = member.read(probe.file_size)
+        with zf.open(entry):
+            pass
+        source: Any = zf.fp
+        source.seek(entry.header_offset + 26)
+        source.seek(entry.header_offset + 30 + sum(struct.unpack("<HH", source.read(4))))
+        raw = source.read(entry.compress_size)
         decoder = bz2.BZ2Decompressor()
         data = decoder.decompress(raw, max_length=entry.file_size + 1)
         if (len(raw) != entry.compress_size or not decoder.eof or decoder.unused_data or
                 len(data) != entry.file_size or zlib.crc32(data) != entry.CRC):
             raise zipfile.BadZipFile("Invalid BZIP2 member")
         return data
+    probe = copy.copy(entry)
     probe.file_size += 1
     with zf.open(probe) as member:
         data = member.read(probe.file_size)
