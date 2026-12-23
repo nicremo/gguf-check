@@ -4494,7 +4494,8 @@ class _ArchiveView:
 class _TarStream:
     """Bound decompressed TAR reads and forward seeks, including skipped members."""
 
-    def __init__(self, stream: Any, reader: SafeFileReader) -> None:
+    def __init__(self, stream: Any, reader: SafeFileReader, scan: _ArchiveScan) -> None:
+        self.scan = scan
         self.stream = stream
         self.reader = reader
         self.last = b""
@@ -4507,7 +4508,7 @@ class _TarStream:
 
     def seek(self, offset: int, whence: int = 0) -> int:
         target = offset + (self.tell() if whence == 1 else 0)
-        if whence not in (0, 1) or not self.tell() <= target <= MAX_ARCHIVE_TOTAL_BYTES:
+        if whence not in (0, 1) or not 0 <= target - self.tell() <= self.scan.remaining:
             raise ScanLimitError("TAR seek limit")
         while self.tell() < target:
             if not self.read(min(target - self.tell(), 65536)):
@@ -4515,7 +4516,7 @@ class _TarStream:
         return target
 
     def read(self, size: int) -> bytes:
-        if not 0 <= size <= MAX_ARCHIVE_TOTAL_BYTES - self.tell():
+        if not 0 <= size <= self.scan.remaining:
             raise ScanLimitError("TAR expansion limit")
         parts = []
         while size:
@@ -4523,6 +4524,7 @@ class _TarStream:
             chunk = self.stream.read(min(size, 65536))
             if not chunk:
                 break
+            self.scan.remaining -= len(chunk)
             parts.append(chunk)
             size -= len(chunk)
         data = b"".join(parts)
@@ -4699,9 +4701,10 @@ class _ArchiveScan:
                 _check_named_templates(obj["chat_template"], name, self.findings, self.coverage, name)
             elif low.endswith("chat_template.json"):
                 _check_named_templates(obj, name, self.findings, self.coverage, name)
-            if low.endswith("tokenizer_config.json"):
-                # Token strings interpolated by the template may carry their own markers.
-                self.findings.extend(analyze_template_text(data.decode("utf-8"), name)[0])
+            if low.endswith("tokenizer_config.json") or (
+                    low.endswith("chat_template.json") and _coverage_rank(self.coverage.get(name, "")) >= 2):
+                # Keep the bounded text check for interpolated tokens or unknown layouts.
+                self.findings.extend(analyze_template_text(data.decode("utf-8")[:MAX_TEMPLATE_CHARS], name)[0])
             self.coverage[name] = "vollständig"
         elif low.endswith(_TEMPLATE_SUFFIXES) or "modelfile" in low:
             self.findings.extend(analyze_template_text(data.decode("utf-8", "replace"), name)[0])
@@ -4805,7 +4808,12 @@ class _ArchiveScan:
                 self.coverage[entry.name] = "unvollständig"
                 continue
             try:
-                self._reserve(entry.size, limit)
+                if isinstance(archive.fileobj, _TarStream):
+                    # The wrapper charges every decompressed byte, including headers.
+                    if not 0 <= entry.size <= min(limit, self.remaining):
+                        raise ScanLimitError("TAR member size")
+                else:
+                    self._reserve(entry.size, limit)
                 stream = archive.extractfile(entry)
                 if stream is None:
                     raise tarfile.ReadError("TAR entry")
@@ -5053,7 +5061,12 @@ def _npy_dtype(descr: Any) -> Tuple[bool, int]:
         if not match:
             raise ValueError("NPY dtype")
         kind, width = match.groups()
-        return False, int(width) * (4 if kind == "U" else 1)
+        size = int(width)
+        widths = {"b": (1,), "i": (1, 2, 4, 8), "u": (1, 2, 4, 8), "f": (2, 4, 8, 12, 16),
+                  "c": (8, 16, 24, 32), "m": (8,), "M": (8,)}
+        if kind in widths and size not in widths[kind]:
+            raise ValueError("NPY item size")
+        return False, size * (4 if kind == "U" else 1)
     if isinstance(descr, list):
         objects = False
         width = 0
@@ -6015,9 +6028,10 @@ def scan_archive_safe(
             elif head.startswith(b"\xfd7zXZ\x00"):
                 compressed = lzma.LZMAFile(raw)
             try:
-                stream = _TarStream(compressed, reader) if compressed else raw
+                scan = _ArchiveScan(coverage, findings)
+                stream = _TarStream(compressed, reader, scan) if compressed else raw
                 with tarfile.open(fileobj=stream, mode="r:") as tf:
-                    _ArchiveScan(coverage, findings).tar(tf)
+                    scan.tar(tf)
             finally:
                 if compressed:
                     compressed.close()

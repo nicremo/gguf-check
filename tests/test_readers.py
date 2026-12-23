@@ -124,7 +124,7 @@ class Streams(OfflineCase):
                 self.assertEqual(self.scan(name, raw)["regeln"][0]["id"], "PKL-001")
 
     def test_numeric_layout(self) -> None:
-        for data in (npy("<f8"), npy("unknown"), b"\x93NUMPY\x01\0\x0f\0{'descr':'<i4'}"):
+        for data in (npy("<f8"), npy("unknown"), npy("f0"), b"\x93NUMPY\x01\0\x0f\0{'descr':'<i4'}"):
             self.assertEqual(self.scan("x.npy", data)["status"], "UNKLAR")
             self.assertEqual(self.scan("x.npz", zipped("a.npy", data))["status"], "UNKLAR")
         self.assertEqual(self.scan("x.npy", npy("<f8", bytes(8)))["schweregrad"], "OK")
@@ -207,6 +207,11 @@ class Archives(OfflineCase):
             self.assertEqual(row["status"], "UNKLAR")
             self.assertIn("Budget", str(row["abdeckung"]))
             self.assertEqual(self.scan("x.tar", data)["regeln"][0]["id"], "PKL-001")
+        nested = tar_bytes(("x.zip", zipped("a.pkl", b"N.")))
+        with patch.object(gc, "MAX_ARCHIVE_TOTAL_BYTES", 1536):
+            self.assertEqual(self.scan("x.tar.bz2", bz2.compress(nested))["status"], "UNKLAR")
+        with patch.object(gc, "MAX_ARCHIVE_TOTAL_BYTES", 1538):
+            self.assertEqual(self.scan("x.tar.bz2", bz2.compress(nested))["status"], "OK")
 
 
 class ReferencesAndReports(OfflineCase):

@@ -17,6 +17,9 @@ Experimental release. The standalone scanner continues to use only the Python st
 
 ### Inspection
 
+- Checked GGUF tensor order, empty tensors, boolean arrays and metadata-only hashes. Bounded Safetensors shape arithmetic and checked ONNX functions and training graphs.
+- Improved Pickle frame and memo checks, compressed streams, NumPy object arrays and size checks, archived templates and Keras configuration handling.
+- Followed nested Ollama manifest lists within a shared limit. Flagged missing model coverage, invalid references and duplicate manifest keys. Escaped control characters and lone surrogates in reports.
 - Tested on real Windows 11, Linux arm64, Linux x64 and macOS machines with existing model collections.
 - Large tokenizers from current models such as Qwen, Gemma and Llama no longer make a standard scan unclear. Merged GGUF files with a shard count of 0 no longer raise an alert.
 - Read PyTorch files saved before version 1.6, Python 2 NumPy headers and Ollama manifest lists with several runner variants.
