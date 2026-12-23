@@ -22,7 +22,7 @@ Experimental release. The standalone scanner continues to use only the Python st
 - Followed nested Ollama manifest lists within a shared limit. Flagged missing model coverage, invalid references and duplicate manifest keys. Escaped control characters and lone surrogates in reports.
 - Tested on Windows 11, Linux arm64 and macOS machines with existing model collections. Automated tests also run on Linux x64.
 - Large tokenizers from current models such as Qwen, Gemma and Llama no longer make a standard scan unclear. Merged GGUF files with a shard count of 0 no longer raise an alert.
-- Hugging Face checks name weight files that they cannot inspect, retry a stalled download once, stop after the first denied request and download much less header data. Pull request revisions and `owner/repo@revision` work. Other hosts are rejected.
+- Hugging Face checks name weight files that they cannot inspect, retry a stalled or truncated download once, stop after the first denied request and download much less header data. Pull request revisions and `owner/repo@revision` work. Other hosts are rejected.
 - Configurations with `Infinity` or `NaN` are checked completely. Code from another repository of the same publisher is unclear instead of suspicious.
 - Recognized the older ARM types Q4_0_4_4, Q4_0_4_8 and Q4_0_8_8.
 - Read PyTorch files saved before version 1.6, Python 2 NumPy headers and Ollama manifest lists with several runner variants.
@@ -42,6 +42,7 @@ Experimental release. The standalone scanner continues to use only the Python st
 - PowerShell aliases that appear as plain vocabulary entries no longer raise an alarm.
 - Linux startup checks follow unit aliases instead of reporting them as unreadable.
 - Report targets are checked before the scan starts. `--max-file-seconds` now also applies to deep scans.
+- If the interface cannot write an automatic report, it repeats the reason after closing and returns 2 instead of 0.
 - Alerts lead the HTML summary and the interface message even when another file could not be checked.
 - Bounded archive reads, directory allocation and decompression. Batched GGUF string-array reads and skipped uncompressed numeric NumPy array bodies. Compressed entries are checked against actual expansion limits. ZIP inspection supports stored, DEFLATE and BZIP2 members and checks the permitted prefix of large directories. Compressed TAR budgets include skipped entries.
 - Improved cancellation, terminal restoration, signal forwarding, closed-pipe handling, language selection, control-character filtering and launcher errors.

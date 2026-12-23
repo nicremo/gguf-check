@@ -63,7 +63,10 @@ class RemoteTests(OfflineCase):
         rows = self.remote({"config.json": b"{}", "pytorch_model.bin": b"x", "README.md": b"x"})
         self.assertEqual([r["status"] for r in rows], ["OK", "UNKLAR"])
         self.assertIn("pytorch_model.bin", rows[1]["hinweise"][0])
-        self.assertEqual(self.remote({"pytorch_model.bin": b"x"}), [])
+        row, = self.remote({"pytorch_model.bin": b"x"})
+        self.assertEqual(row["status"], "FEHLER")
+        self.assertIn("pytorch_model.bin", row["hinweise"][0])
+        self.assertTrue(gc._scan_failed([row], [], True, False, gc.DiscoveryStats()))
 
     def test_gated_repository_stops_after_one_request(self) -> None:
         rows = self.remote({"config.json": b"{}", "tokenizer_config.json": b"{}", "a.bin": b"x"}, error=401)
@@ -102,6 +105,22 @@ class RemoteTests(OfflineCase):
         self.http.reset_mock()
         self.http.side_effect = [denied]
         with self.assertRaises(urllib.error.HTTPError):
+            gc.http_fetch_range_strict("https://test.invalid", 0, 1)
+        self.assertEqual(self.http.call_count, 1)
+
+    def test_retry_after_early_close(self) -> None:
+        for status, headers in ((206, {"Content-Range": "bytes 0-3/4"}), (200, {"Content-Length": "4"})):
+            with self.subTest(status=status):
+                self.http.reset_mock()
+                self.http.side_effect = [Response(b"ab", status, headers), Response(b"abcd", status, headers)]
+                self.assertEqual(gc.http_fetch_range_strict("https://test.invalid", 0, 3), (b"abcd", 4))
+                self.http.side_effect = [Response(b"ab", status, headers) for _ in range(2)]
+                with self.assertRaises(RuntimeError):
+                    gc.http_fetch_range_strict("https://test.invalid", 0, 3)
+                self.assertEqual(self.http.call_count, 4)
+        self.http.reset_mock()
+        self.http.side_effect = [Response(b"ab", 206, {"Content-Range": "bytes 1-2/4"})]
+        with self.assertRaises(RuntimeError):
             gc.http_fetch_range_strict("https://test.invalid", 0, 1)
         self.assertEqual(self.http.call_count, 1)
 

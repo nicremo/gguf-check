@@ -1099,6 +1099,10 @@ def resolve_hf_token(explicit: Optional[str] = None) -> Optional[str]:
     return None
 
 
+class _ShortBody(RuntimeError):
+    """The connection closed before the announced body was complete."""
+
+
 def _http_fetch_range_once(
     url: str,
     start: int,
@@ -1133,9 +1137,9 @@ def _http_fetch_range_once(
             if last != limit or last < start:
                 raise RuntimeError(L("Unexpected end of requested range", "Unerwartetes Ende des angeforderten Bereichs"))
             data = resp.read(expected + 1)
-            if len(data) != last - start + 1:
-                raise RuntimeError(L("Incomplete range response", "Unvollständige Teilantwort"))
-            if len(data) > expected:
+            if len(data) < last - start + 1:
+                raise _ShortBody(L("Incomplete range response", "Unvollständige Teilantwort"))
+            if len(data) > last - start + 1:
                 raise RuntimeError(L("Server returned more bytes than requested", "Server lieferte mehr Bytes als angefordert"))
             return data, total_size
         if status == 200:
@@ -1148,9 +1152,9 @@ def _http_fetch_range_once(
                     L("Server ignored HTTP Range request (HTTP 200); aborted to avoid full download", "Server ignoriert HTTP-Range-Anfrage (HTTP 200); Abbruch zum Schutz vor Volldownload")
                 )
             data = resp.read(expected + 1)
-            if total_size is not None and len(data) != total_size:
-                raise RuntimeError(L("Incomplete HTTP response", "Unvollständige HTTP-Antwort"))
-            if len(data) > expected:
+            if total_size is not None and len(data) < total_size:
+                raise _ShortBody(L("Incomplete HTTP response", "Unvollständige HTTP-Antwort"))
+            if len(data) > (expected if total_size is None else total_size):
                 raise RuntimeError(
                     L("Server ignored HTTP Range request (response too large); aborted", "Server ignoriert HTTP-Range-Anfrage (Antwort zu groß); Abbruch vor Volldownload")
                 )
@@ -1160,9 +1164,10 @@ def _http_fetch_range_once(
 
 def http_fetch_range_strict(url: str, start: int, end_inclusive: int, token: Optional[str] = None) -> Tuple[bytes, Optional[int]]:
     """Fetch one byte range. Retry once after a stalled or dropped connection."""
+    from http.client import IncompleteRead
     try:
         return _http_fetch_range_once(url, start, end_inclusive, token)
-    except OSError as exc:
+    except (OSError, IncompleteRead, _ShortBody) as exc:
         if getattr(exc, "code", None) is not None:
             raise  # An HTTP status is a definite answer.
         return _http_fetch_range_once(url, start, end_inclusive, token)
@@ -7750,15 +7755,21 @@ def scan_hf_remote(
                 "regeln": [], "abdeckung": {"remote": "fehlerhaft"},
             })
             if denied:
+                skipped.clear()
                 break  # Every other file would fail the same way.
-    if skipped and any(r["status"] != "FEHLER" for r in results):
+    if skipped:
         names = ", ".join(escape_terminal(os.path.basename(p), 48) for p in skipped[:3])
-        results.append(_finalize_artifact_result(
+        inspected = any(r["status"] != "FEHLER" for r in results)
+        row = _finalize_artifact_result(
             {"datei": repo, "pfad": f"https://huggingface.co/{repo}", "format": "HF-Remote", "groesse": 0,
              "gelesene_bytes": 0, "revision": revision},
             [], {"remote": "unvollständig"}, unclear_reason=L(
                 f"{len(skipped)} weight file(s) can only be checked after download: {names}",
-                f"{len(skipped)} Gewichtsdatei(en) erst nach dem Download prüfbar: {names}")))
+                f"{len(skipped)} Gewichtsdatei(en) erst nach dem Download prüfbar: {names}"))
+        if not inspected:
+            # Nothing was checked, so the target itself still counts as failed.
+            row.update(status="FEHLER", schweregrad="FEHLER", risiko_score=None)
+        results.append(row)
     return results
 
 
@@ -9206,6 +9217,7 @@ class RawTerminal:
         self._win_old_cp: Optional[int] = None
         self._win_input: Optional[Tuple[int, int]] = None
         self._pending_sig = 0
+        self._announced = False
         self._active = False
         self._ev_buf: "collections.deque[Tuple[str, Any]]" = collections.deque()
 
@@ -9264,6 +9276,9 @@ class RawTerminal:
         if os.name == "posix" and threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP):
                 self._handlers[sig] = signal.signal(sig, self._signal)
+            if not self._announced:
+                self._announced = True
+                self._notify_launcher()
         self._active = True
         # Alt-screen + hide cursor + SGR 1006 mouse tracking + clear
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
@@ -9274,6 +9289,18 @@ class RawTerminal:
         if not self._pending_sig or self._pending_sig == signal.SIGTSTP:
             self._pending_sig = sig
 
+    @staticmethod
+    def _notify_launcher() -> bool:
+        """Signal our own npm launcher. Return False if it is gone."""
+        parent = os.getppid()
+        if parent > 1 and os.environ.get("GGUF_CHECK_JOB_PARENT") == str(parent):
+            try:
+                if os.getpgid(parent) == os.getpgrp():
+                    os.kill(parent, signal.SIGUSR2)
+            except ProcessLookupError:
+                return False
+        return True
+
     def process_signal(self) -> int:
         """Handle pending signals only between terminal operations."""
         sig = self._pending_sig
@@ -9283,13 +9310,8 @@ class RawTerminal:
         if sig == signal.SIGTSTP:
             self.__exit__()
             # Tell our launcher to stop only after terminal restoration.
-            parent = os.getppid()
-            if parent > 1 and os.environ.get("GGUF_CHECK_JOB_PARENT") == str(parent):
-                try:
-                    if os.getpgid(parent) == os.getpgrp():
-                        os.kill(parent, signal.SIGUSR2)
-                except ProcessLookupError:
-                    return 129
+            if not self._notify_launcher():
+                return 129
             os.kill(os.getpid(), signal.SIGSTOP)
             self.__enter__()
             self.resized = True
@@ -9552,6 +9574,7 @@ class GGUFCheckTUI:
         self.hf_repo_input = ""
         self.opt_group_tensors = True
         self.opt_auto_export = False
+        self.auto_export_error = ""
 
         # Screen 2 & 3: Live scan & Findings state
         self.scan_active = False
@@ -9720,6 +9743,7 @@ class GGUFCheckTUI:
         self.scanned_realpaths = set()
         self.scan_roots = []
         self.target_failed = False
+        self.auto_export_error = ""
         self.live_feed = []
         self.live_scroll = 0
         self.res_sel = 0
@@ -10033,6 +10057,7 @@ class GGUFCheckTUI:
                     self.exit_code = 130 if self.scan_interrupted else (1 if has_alert else (2 if failed else 0))
                     if self.opt_auto_export and not self.scan_interrupted:
                         self._do_export()
+                        self.auto_export_error = self.exp_message if self.exp_is_error else ""
                     else:
                         msg = (
                             L(
@@ -10175,6 +10200,7 @@ class GGUFCheckTUI:
                 written.append(self._disp_path(jp))
             self.exp_message = L("Saved: ", "Gespeichert: ") + ", ".join(written)
             self.exp_is_error = False
+            self.auto_export_error = ""
             self.set_toast(self.exp_message, 5.0)
         except Exception as exc:
             self.exp_message = L(f"Export failed: {exc}", f"Export fehlgeschlagen: {exc}")
@@ -11483,7 +11509,9 @@ def run_tui_app(
                 app.cancel_scan()
                 if app._scan_thread is not None:
                     app._scan_thread.join(timeout=2.0)
-        return app.exit_code
+    if app.auto_export_error:
+        print(escape_terminal(app.auto_export_error, 400), file=sys.stderr)
+    return app.exit_code or (2 if app.auto_export_error else 0)
 
 
 # =============================================================================
@@ -11567,8 +11595,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--standard", action="store_true", help=L("Standard Scan (default in CLI mode).", "Standard Scan (Vorgabe im CLI-Modus)."))
     mode_grp.add_argument("--deep", action="store_true", help=L("Deep Scan: search local drives, check renamed files, more weights and SHA-256.", "Deep Scan: lokale Laufwerke durchsuchen, umbenannte Dateien, mehr Gewichte und SHA-256 prüfen."))
     ap.add_argument("--tui", "-i", "--interactive", dest="tui", action="store_true", help=L("Launch full-screen interactive TUI (mouse, filter, inspector & export).", "Interaktive Vollbild-TUI (Maus, Filter, Inspektor & Export) starten."))
-    ap.add_argument("--de", dest="lang_de", action="store_true", help=L("Switch all output and TUI to German (also accepts -de).", "Gesamte Ausgabe und TUI auf Deutsch umschalten (auch -de)."))
-    ap.add_argument("--en", dest="lang_en", action="store_true", help=L("Use English output (default).", "Englische Ausgabe verwenden (Standard)."))
+    ap.add_argument("--de", dest="lang", action="store_const", const="de", help=L("Switch all output and TUI to German (also accepts -de).", "Gesamte Ausgabe und TUI auf Deutsch umschalten (auch -de)."))
+    ap.add_argument("--en", dest="lang", action="store_const", const="en", help=L("Use English output (default).", "Englische Ausgabe verwenden (Standard)."))
     ap.add_argument("--lang", "--language", choices=("en", "de"), default=None, help=L("Output language: en (default) or de.", "Ausgabesprache: en (Standard) oder de."))
     ap.add_argument("--hf", action="append", default=[], help=L("Inspect a Hugging Face repo or URL remotely via HTTP Range (repeatable).", "Hugging-Face-Repo oder URL vor dem Download prüfen (wiederholbar)."))
     ap.add_argument("--token", help=L("Optional Hugging Face token (or set HF_TOKEN env var).", "Optionales Hugging-Face-Token (sonst Umgebungsvariable HF_TOKEN)."))
@@ -11601,10 +11629,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(norm_argv)
     if args.lang:
         set_language(args.lang)
-    elif args.lang_de:
-        set_language("de")
-    elif args.lang_en:
-        set_language("en")
 
     if args.quick and (args.deep or args.standard or args.mode in ("standard", "deep")):
         print(L("--quick requires only mode.", "--quick setzt den Only-Modus voraus."), file=sys.stderr)

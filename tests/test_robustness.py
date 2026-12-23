@@ -96,7 +96,7 @@ class RobustnessTests(OfflineCase):
             ("bytes 0-1/8", b"a"),
             ("bytes 0-1/1", b"ab"),
         ]:
-            self.http.side_effect = [Response(data, 206, {"Content-Range": cr})]
+            self.http.side_effect = [Response(data, 206, {"Content-Range": cr}) for _ in range(2)]
             with self.subTest(cr=cr), self.assertRaises(RuntimeError):
                 gc.http_fetch_range_strict("https://test.invalid", 0, 1)
 

@@ -167,7 +167,35 @@ os.execv(sys.argv[1], sys.argv[1:])
                 until(b"2026l")
                 os.write(master, b"q")
                 until(b"READY> ")
-            os.write(master, b"exit\n")
+            # Ctrl+Z before the interface is ready, and in a scan without it.
+            slow = self.root / "slow-python"
+            slow.write_text(
+                '#!/bin/sh\n[ "$1" = -c ] || { echo STARTING; sleep 1; }\n'
+                'exec "$REAL_PYTHON" "$@"\n'
+            )
+            slow.chmod(0o755)
+            os.write(
+                master,
+                f"export REAL_PYTHON={shlex.quote(sys.executable)} "
+                f"GGUF_CHECK_PYTHON={shlex.quote(str(slow))}\n".encode(),
+            )
+            until(b"READY> ")
+            literal = node.replace(" --tui", " -- --tui")
+            for command, marker in ((node, b"2026l"), (literal, b"--tui")):
+                os.write(master, (command + "\n").encode())
+                until(b"STARTING\r\n")
+                os.write(master, b"\x1a")
+                until(b"READY> ")
+                os.write(master, b"fg\n")
+                if command == node:
+                    until(marker)
+                    os.write(master, b"\x1a")
+                    until(b"READY> ")
+                    os.write(master, b"fg\n")
+                    until(marker)
+                    os.write(master, b"q")
+                until(b"READY> ")
+            os.write(master, b"exit 0\n")
             deadline = time.monotonic() + 3
             while proc.poll() is None and time.monotonic() < deadline:
                 if select.select([master], [], [], 0.1)[0]:

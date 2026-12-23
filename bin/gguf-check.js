@@ -123,12 +123,16 @@ const noop = () => {};
 process.on("SIGINT", noop);
 
 // Wait for terminal restoration before yielding the foreground job to the shell.
-const jobControl = process.platform !== "win32" && isatty(0) &&
-  finalArgs.some(arg => ["--tui", "--interactive", "-i"].includes(arg));
-if (jobControl) {
+// The first SIGUSR2 reports that the TUI handles Ctrl+Z, later ones that it stops.
+// Until then, and in scans without the TUI, Ctrl+Z stops both processes as usual.
+if (process.platform !== "win32" && isatty(0)) {
+  let ready = false;
   childEnv.GGUF_CHECK_JOB_PARENT = String(process.pid);
-  process.on("SIGTSTP", noop);
-  process.on("SIGUSR2", () => process.kill(process.pid, "SIGSTOP"));
+  process.on("SIGUSR2", () => {
+    if (ready) process.kill(process.pid, "SIGSTOP");
+    else process.on("SIGTSTP", noop);
+    ready = true;
+  });
 }
 const child = spawn(py.cmd, finalArgs, {
   stdio: "inherit",

@@ -13,8 +13,9 @@ import sys
 import threading
 import types
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from python import gguf_check as gc
 from tests import test_cli
@@ -156,6 +157,25 @@ class Reports(OfflineCase):
         app.exp_base = str(self.root / "fresh.html")
         app._do_export()
         self.assertEqual(sorted(p.name for p in self.root.glob("fresh*")), ["fresh.html", "fresh.json"])
+
+    def test_refused_automatic_report_sets_exit_code(self) -> None:
+        self.write("out.json", b"{}")
+        app = gc.GGUFCheckTUI(use_color=False)
+        app.exp_base, app.opt_auto_export = str(self.root / "out"), True
+        app.results = [self.scan("x.gguf", gguf())]
+        app._ev_q.put(("finished", None))
+        app.running = False
+        terminal = MagicMock()
+        for prepared, code in ((lambda: app.drain_events(), 2), (lambda: app._do_export(), 0)):
+            prepared()
+            err = io.StringIO()
+            with patch.object(gc, "RawTerminal", terminal), patch.object(
+                gc, "GGUFCheckTUI", return_value=app
+            ), redirect_stderr(err):
+                self.assertEqual(gc.run_tui_app(), code)
+            self.assertEqual(bool(err.getvalue()), code == 2)
+            self.assertEqual(app.exit_code, 0)
+            app.exp_base = str(self.root / "fresh")
 
     def test_self_test_write_error(self) -> None:
         parent = self.write("file", b"x")

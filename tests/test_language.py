@@ -22,6 +22,18 @@ class LanguageTests(OfflineCase):
                 self.assertNotIn("non-zero bytes checked", hit["beleg"])
                 self.assertNotIn("Overlay", hit["titel"])
 
+    def test_last_language_option_wins(self) -> None:
+        path = str(self.write("x.gguf", gguf()))
+        for args, lang in (
+            (("--lang", "de", "--en"), "en"),
+            (("--en", "--lang", "de"), "de"),
+            (("-de", "-en"), "en"),
+            (("--en", "--langu=de"), "de"),
+        ):
+            with self.subTest(args=args):
+                self.invoke(path, *args)
+                self.assertEqual(gc.L("en", "de"), lang)
+
     def test_template_and_pickle(self) -> None:
         for lang, cmd, loader in (
             ("en", "chat template", "when loaded"),
