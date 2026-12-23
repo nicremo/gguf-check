@@ -2092,6 +2092,27 @@ def _gguf_read_str(r: Any, endian: str) -> bytes:
     return r.read(n)
 
 
+def _skip_string_array(reader: SafeFileReader, count: int, endian: str) -> None:
+    """Skip length-prefixed strings in bounded windows without seeking per token."""
+    length_at = struct.Struct(endian + "Q").unpack_from
+    pos = reader.tell()
+    while count:
+        if pos + 8 > MAX_GGUF_HEADER_BUDGET:
+            raise ScanLimitError("GGUF header budget")
+        block = reader.read_at(pos, min(65536, MAX_GGUF_HEADER_BUDGET - pos))
+        if len(block) < 8:
+            raise EOFError(L("Incomplete string array", "Unvollständige Textliste"))
+        offset = 0
+        while count and offset + 8 <= len(block):
+            size = length_at(block, offset)[0]
+            if size > MAX_GGUF_STRING_BYTES:
+                raise ValueError(L("Oversized GGUF string", "Zu langer GGUF-Text"))
+            offset += 8 + size
+            count -= 1
+        pos += offset
+    reader.seek(pos)
+
+
 def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str, Tuple[int, int, int]], depth: int = 0) -> Any:
     if depth > 8:
         raise InvalidHeader(L("GGUF metadata nested too deeply", "GGUF-Metadaten zu tief verschachtelt"))
@@ -2111,6 +2132,9 @@ def _gguf_read_val(r: Any, vtype: int, endian: str, key: str, tok_refs: Dict[str
         elif et == 8:
             if key == "general.tags" and n <= 256:
                 return "\n".join(_gguf_read_str(r, endian).decode("utf-8", "replace") for _ in range(n))
+            if isinstance(r, SafeFileReader) and n >= 256:
+                _skip_string_array(r, n, endian)
+                return None
             for _ in range(n):
                 slen = _gguf_unpack(r, "Q", endian)
                 if slen > MAX_GGUF_STRING_BYTES:
@@ -4165,12 +4189,11 @@ def scan_pickle_or_pytorch(
                         findings.extend(pf)
                         coverage[f"pickle:{zname}"] = pcov
                     elif lower_z.endswith(".npy"):
-                        if zi.file_size <= MAX_ARCHIVE_MEMBER_BYTES:
-                            with zf.open(zi, "r") as mf:
-                                ndata = mf.read(min(zi.file_size, 4 << 20))
-                            nf, ncov = _inspect_npy_bytes(ndata, region=f"zip:{zname}")
-                            findings.extend(nf)
-                            coverage[f"npy:{zname}"] = ncov
+                        with zf.open(zi, "r") as mf:
+                            nf, ncov, used = _read_npy(mf, zi.file_size, f"zip:{zname}", MAX_ARCHIVE_TOTAL_BYTES - decompressed)
+                        decompressed += used
+                        findings.extend(nf)
+                        coverage[f"npy:{zname}"] = ncov
                     elif "/code/" in lower_z and lower_z.endswith(".py"):
                         if zi.file_size <= (512 << 10) and decompressed + zi.file_size <= MAX_ARCHIVE_TOTAL_BYTES:
                             script = zf.read(zi)
@@ -4199,8 +4222,8 @@ def scan_pickle_or_pytorch(
     # 2. NumPy .npy (check for object dtype embedding pickle!)
     elif head.startswith(b"\x93NUMPY"):
         res["format"] = "NumPy-NPY"
-        ndata = reader.read_at(0, min(reader.size, 8 << 20))
-        nf, ncov = _inspect_npy_bytes(ndata, region="npy")
+        reader.seek(0)
+        nf, ncov, _ = _read_npy(reader, reader.size, "npy", 8 << 20)
         findings.extend(nf)
         coverage["npy"] = ncov
     # 3. Compressed joblib / pickle (gzip, bz2, xz, zlib)
@@ -4244,6 +4267,30 @@ def scan_pickle_or_pytorch(
     return _finalize_artifact_result(res, findings, coverage, unclear_reason=unclear_reason)
 
 
+def _read_npy(stream: Any, size: int, region: str, budget: int) -> Tuple[List[RuleFinding], str, int]:
+    """Read the header only for numeric arrays. Inspect object data statically."""
+    cap = min(size, budget, MAX_ARCHIVE_MEMBER_BYTES)
+    prefix = stream.read(min(cap, 12))
+    if len(prefix) < 12 or not prefix.startswith(b"\x93NUMPY") or prefix[6] not in (1, 2, 3):
+        return [], "unvollständig (NPY)", len(prefix)
+    offset = 10 if prefix[6] == 1 else 12
+    end = offset + int.from_bytes(prefix[8:offset], "little")
+    if end < 12 or end > min(cap, 1 << 20):
+        return [], "unvollständig (NPY)", len(prefix)
+    data = prefix + stream.read(end - 12)
+    if len(data) != end or b"descr" not in data:
+        return [], "unvollständig (NPY)", len(data)
+    if _NPY_OBJECT.search(data[offset:].decode("latin1")):
+        data += stream.read(min(cap - end, MAX_PICKLE_BYTES))
+        if len(data) < size:
+            return _inspect_npy_bytes(data, region)[0], "unvollständig (Budget)", len(data)
+    findings, status = _inspect_npy_bytes(data, region)
+    return findings, status, len(data)
+
+
+_NPY_OBJECT = re.compile(r"""['"][|<>]?O[0-9]*['"]""")
+
+
 def _inspect_npy_bytes(data: bytes, region: str) -> Tuple[List[RuleFinding], str]:
     """Check NumPy .npy header; if dtype is Python object ('O'), scan embedded pickle."""
     if not data.startswith(b"\x93NUMPY") or len(data) < 12:
@@ -4259,7 +4306,7 @@ def _inspect_npy_bytes(data: bytes, region: str) -> Tuple[List[RuleFinding], str
         hdr_s = data[12:body_off].decode("utf-8", errors="replace")
     else:
         return [], f"unbekannte npy-Version {major}"
-    if re.search(r"'descr'\s*:\s*['\"][|<>]?O['\"]", hdr_s):
+    if _NPY_OBJECT.search(hdr_s):
         pf, pcov, _ = analyze_pickle_bytes(data[body_off:], region=f"{region}:object_pickle")
         if not pf:
             pf.append(RuleFinding(
