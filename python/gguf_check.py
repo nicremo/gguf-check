@@ -565,6 +565,10 @@ def safe_platform_info() -> str:
     return f"{safe_os_name()} ({sys.platform})"
 
 
+# JSON already escapes C0. Use the same additional controls for every report.
+_REPORT_CONTROLS = re.compile(r"[\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f\ud800-\udfff]")
+
+
 def escape_terminal(text: str, max_len: int = 240, keep_newline: bool = False) -> str:
     """Neutralize control chars, ANSI escapes, BiDi overrides and Unicode tags."""
     if not isinstance(text, str):
@@ -578,16 +582,10 @@ def escape_terminal(text: str, max_len: int = 240, keep_newline: bool = False) -
             out.append("\\n")
         elif ch == "\r":
             out.append("\\r")
-        elif o < 0x20 or 0x7F <= o <= 0x9F:
+        elif o < 0x20:
             out.append(f"\\x{o:02x}")
-        elif (
-            o in (0x2028, 0x2029, 0xFEFF)
-            or 0x200B <= o <= 0x200F
-            or 0x202A <= o <= 0x202E
-            or 0x2060 <= o <= 0x2069
-            or 0xE0000 <= o <= 0xE007F
-        ):
-            out.append(f"\\u{o:04x}" if o <= 0xFFFF else f"\\U{o:08x}")
+        elif o >= 0x7F and _REPORT_CONTROLS.fullmatch(ch):
+            out.append(f"\\x{o:02x}" if o < 256 else f"\\u{o:04x}" if o <= 0xFFFF else f"\\U{o:08x}")
         else:
             out.append(ch)
         if max_len > 0 and len(out) >= max_len:
@@ -5128,7 +5126,7 @@ def _check_onnx_external_location(loc: str, base_dir: str, tensor_name: str, fin
     is_abs = os.path.isabs(loc) or bool(re.match(r"^[A-Za-z]:[/\\]", loc)) or loc.startswith("\\\\")
     has_trav = ".." in norm_loc.split("/")
     is_url = "://" in loc
-    if is_abs or has_trav or is_url:
+    if "\x00" in loc or is_abs or has_trav or is_url:
         findings.append(RuleFinding(
             id="REF-001",
             titel=L("ONNX external-data path traversal", "ONNX External-Data Path-Traversal erkannt"),
@@ -5163,8 +5161,12 @@ def _check_onnx_external_location(loc: str, base_dir: str, tensor_name: str, fin
                         bedeutung=L("Symlink escape when loading external tensor weights (CVE-2026-27489).", "Symlink-Ausbruch beim Laden externer Tensor-Gewichte (CVE-2026-27489)."),
                         aktion=L("Do not load this model and inspect the symlink.", "Modell nicht laden und Symlink prüfen."),
                     ))
-        except OSError as exc:
-            raise ValueError(L("Cannot inspect external path", "Externer Pfad nicht prüfbar")) from exc
+        except (OSError, ValueError):
+            findings.append(RuleFinding(
+                "COV-001", L("Cannot inspect external path", "Externer Pfad nicht prüfbar"),
+                "pfad", "HINWEIS", 20, "hoch", escape_terminal(loc, 100),
+                L("Path check incomplete.", "Pfadprüfung unvollständig."),
+                L("Verify the referenced file.", "Referenzierte Datei prüfen."), "onnx.external_data"))
 
 
 def _inspect_onnx_tensor_proto(buf: bytes, start: int, end: int, base_dir: str, findings: List[RuleFinding]) -> None:
@@ -5922,10 +5924,18 @@ def scan_hf_config_or_template(
                 missing_shards = 0
                 for sh in shards:
                     norm_sh = sh.replace("\\", "/")
-                    shard_path = os.path.join(folder, sh)
-                    if (os.path.isabs(sh) or ".." in norm_sh.split("/") or "://" in sh or
-                            (not os.path.realpath(shard_path).startswith(os.path.realpath(folder) + os.sep)
-                             and not _resolve_hf_snapshot_link(shard_path))):
+                    unsafe = "\x00" in sh or os.path.isabs(sh) or ".." in norm_sh.split("/") or "://" in sh
+                    if not unsafe:
+                        try:
+                            shard_path = os.path.join(folder, sh)
+                            unsafe = (not os.path.realpath(shard_path).startswith(os.path.realpath(folder) + os.sep)
+                                      and not _resolve_hf_snapshot_link(shard_path))
+                            if not unsafe and not os.path.exists(shard_path):
+                                missing_shards += 1
+                        except (OSError, ValueError):
+                            coverage["shard_index"] = "unvollständig"
+                            continue
+                    if unsafe:
                         findings.append(RuleFinding(
                             id="REF-001",
                             titel=L("Unsafe shard path in weight_map", "Unsicherer Shard-Pfad in weight_map"),
@@ -5938,8 +5948,6 @@ def scan_hf_config_or_template(
                             bedeutung=L("Shard reference attempts to escape the model directory.", "Shard-Referenz versucht, den Modellordner zu verlassen."),
                             aktion=L("Do not load this model.", "Modell nicht laden."),
                         ))
-                    elif not os.path.exists(os.path.join(folder, sh)):
-                        missing_shards += 1
                 if missing_shards:
                     res["hinweise"].append(L(f"{missing_shards} of {len(shards)} referenced shard files missing", f"{missing_shards} von {len(shards)} referenzierten Shards fehlen im Ordner"))
                 coverage["shard_index"] = "vollständig"
@@ -6310,7 +6318,7 @@ def _expand_validated_dir(raw_path: str) -> Optional[str]:
     if not isinstance(raw_path, str):
         return None
     s = raw_path.strip()
-    if not s or "://" in s:
+    if not s or "\x00" in s or "://" in s:
         return None
     expanded = os.path.expanduser(s)
     if not os.path.isabs(expanded):
@@ -8472,8 +8480,7 @@ def localize_json_report(data: Dict[str, Any]) -> Dict[str, Any]:
 def _report_json(data: Dict[str, Any]) -> str:
     """Keep normal Unicode readable while escaping invisible direction and tag controls."""
     text = json.dumps(data, ensure_ascii=False, indent=2)
-    return re.sub(r"[\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f\ud800-\udfff]",
-                  lambda m: json.dumps(m.group(), ensure_ascii=True)[1:-1], text)
+    return _REPORT_CONTROLS.sub(lambda m: json.dumps(m.group(), ensure_ascii=True)[1:-1], text)
 
 
 def _check_report_target(target_path: str, is_html: bool, scanned_realpaths: Set[str]) -> str:
@@ -11556,6 +11563,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         missing = [p for p in explicit_paths if not os.path.exists(win_long_path(os.path.expanduser(p)))]
         if missing:
+            missing = [escape_terminal(path, 0) for path in missing]
             print(L(f"Error: Path does not exist: {', '.join(missing)}", f"Fehler: Angegebener Pfad existiert nicht: {', '.join(missing)}"), file=sys.stderr)
             return 2
 
@@ -11889,24 +11897,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 try:
                     _atomic_write_text(args.json, json_text + "\n", scanned_realpaths)
-                    ui.println(L(f"\nJSON report saved: {args.json}", f"\nJSON-Bericht gespeichert: {args.json}"))
+                    ui.println(L(f"\nJSON report saved: {escape_terminal(args.json, 0)}", f"\nJSON-Bericht gespeichert: {escape_terminal(args.json, 0)}"))
                 except Exception as exc:
-                    print(L(f"Error writing JSON report: {exc}", f"Fehler beim Schreiben des JSON-Berichts: {exc}"), file=sys.stderr)
+                    print(L(f"Error writing JSON report: {escape_terminal(str(exc), 0)}", f"Fehler beim Schreiben des JSON-Berichts: {escape_terminal(str(exc), 0)}"), file=sys.stderr)
                     return 2
 
         if args.html:
             try:
                 html_text = render_html_report(report_data)
                 _atomic_write_text(args.html, html_text, scanned_realpaths)
-                ui.println(L(f"HTML report saved: {args.html}", f"HTML-Bericht gespeichert: {args.html}"))
+                ui.println(L(f"HTML report saved: {escape_terminal(args.html, 0)}", f"HTML-Bericht gespeichert: {escape_terminal(args.html, 0)}"))
             except Exception as exc:
-                print(L(f"Error writing HTML report: {exc}", f"Fehler beim Schreiben des HTML-Berichts: {exc}"), file=sys.stderr)
+                print(L(f"Error writing HTML report: {escape_terminal(str(exc), 0)}", f"Fehler beim Schreiben des HTML-Berichts: {escape_terminal(str(exc), 0)}"), file=sys.stderr)
                 return 2
 
         return exit_code
     except ValueError as exc:
         ui.clear_live()
-        print(L(f"Error: {exc}", f"Fehler: {exc}"), file=sys.stderr)
+        print(L(f"Error: {escape_terminal(str(exc), 0)}", f"Fehler: {escape_terminal(str(exc), 0)}"), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         ui.clear_live()

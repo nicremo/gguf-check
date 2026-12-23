@@ -13,6 +13,7 @@ import zlib
 from unittest.mock import patch
 
 from python import gguf_check as gc
+from tests import test_cli
 from tests.fixtures import OfflineCase, gguf, safetensors, zipped
 from tests.samples import _build_gguf_raw, _onnx_ext_tensor, _pb_ld, _varint
 
@@ -206,3 +207,59 @@ class Archives(OfflineCase):
             self.assertEqual(row["status"], "UNKLAR")
             self.assertIn("Budget", str(row["abdeckung"]))
             self.assertEqual(self.scan("x.tar", data)["regeln"][0]["id"], "PKL-001")
+
+
+class ReferencesAndReports(OfflineCase):
+    invoke = test_cli.CommandTests.invoke
+
+    def test_onnx_nul(self) -> None:
+        graph = b"".join(_pb_ld(5, _onnx_ext_tensor(name, path)) for name, path in (("a", "\0"), ("b", "../x")))
+        row = self.scan("a.onnx", b"\x08\x09" + _pb_ld(7, graph))
+        self.assertEqual(row["schweregrad"], "KRITISCH")
+        self.assertEqual({r["region"] for r in row["regeln"]}, {"onnx.tensor:a", "onnx.tensor:b"})
+
+    def test_shard_nul(self) -> None:
+        data = json.dumps({"weight_map": {"a": "\0", "b": "../x"}}).encode()
+        row = self.scan("model.safetensors.index.json", data)
+        self.assertEqual(row["regeln"][0]["id"], "REF-001")
+        self.assertEqual(row["abdeckung"]["shard_index"], "vollständig")
+        self.assertIsNone(gc._expand_validated_dir("~/a\0b"))
+
+    def test_surrogate_report(self) -> None:
+        path = self.write("chat_template.jinja", b"__class__\\ud800")
+        report = self.root / "report.html"
+        rc, output, _ = self.invoke(str(path), "--json", "-", "--html", str(report))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(output)["summary"]["exit_code"], rc)
+        self.assertIn(r"\ud800", report.read_text(encoding="utf-8"))
+
+    def test_c1_json(self) -> None:
+        value = "".join(map(chr, range(127, 160)))
+        text = gc._report_json({"a": value})
+        self.assertFalse(any(c in text for c in value))
+        self.assertEqual(json.loads(text)["a"], value)
+
+    def test_bidi_reports(self) -> None:
+        path = self.write("x.jinja", "__class__\u061c\u206a".encode())
+        report = self.root / "report.html"
+        rc, out, err = self.invoke(str(path), "--html", str(report))
+        self.assertEqual(rc, 1)
+        for text in (out + err, report.read_text(encoding="utf-8"), gc._report_json({"a": "\u061c\u206a"})):
+            self.assertNotRegex(text, "[\u061c\u206a]")
+
+    def test_cli_path_controls(self) -> None:
+        path = self.write("x.gguf", gguf())
+        for flag in ("--json", "--html"):
+            dest = str(self.root / ("report\u061c." + flag[2:]))
+            rc, out, err = self.invoke(str(path), flag, dest)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("\u061c", out + err)
+        rc, out, err = self.invoke(str(self.root / "missing\x1b.gguf"))
+        self.assertEqual(rc, 2)
+        self.assertNotIn("\x1b", out + err)
+
+    def test_safetensors_large_shape(self) -> None:
+        data = safetensors({"__metadata__": {"t": "__class__"},
+                            "w": {"dtype": "F32", "shape": [10**2150] * 2, "data_offsets": [0, 0]}}, b"")
+        row = self.scan("x.safetensors", data)
+        self.assertEqual({r["id"] for r in row["regeln"]}, {"TPL-002", "FMT-001"})
