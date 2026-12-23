@@ -68,3 +68,72 @@ class ScopeTests(OfflineCase):
         ):
             gc.main(["--tui"])
             token.assert_not_called()
+
+    def test_explicit_mixed_empty(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+        good = self.write("good.gguf", gguf())
+        self.assertEqual(self.invoke(str(empty), str(good))[0], 2)
+
+    def test_ollama_missing_layer(self) -> None:
+        self.write(
+            "manifests/team/demo/latest",
+            json.dumps(
+                {
+                    "layers": [
+                        {
+                            "digest": "sha256:" + "a" * 64,
+                            "mediaType": "application/vnd.ollama.image.template",
+                        }
+                    ]
+                }
+            ).encode(),
+        )
+        self.write("good.gguf", gguf())
+        code, out, _ = self.invoke(str(self.root), "--strict", "--json", "-")
+        self.assertEqual(code, 2)
+        self.assertTrue(json.loads(out)["ollama_templates"][0]["incomplete"])
+
+    def test_snapshot_alias_context(self) -> None:
+        cache = self.root / "models--fixture--sample"
+        blob = self.write(
+            "models--fixture--sample/blobs/abcd",
+            b'{"auto_map":{"AutoModel":"team/sample--code.Example"}}',
+        )
+        snap = cache / "snapshots" / "main"
+        snap.mkdir(parents=True)
+        for name in ("tokenizer_config.json", "config.json"):
+            (snap / name).symlink_to(blob)
+        code, out, _ = self.invoke(
+            str(snap / "tokenizer_config.json"),
+            str(snap / "config.json"),
+            "--json",
+            "-",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("REPO-002", out)
+
+    def test_report_alias(self) -> None:
+        self.assertEqual(
+            self.invoke(
+                str(self.write("model.gguf", gguf())),
+                "--json",
+                str(self.root / "report"),
+                "--html",
+                str(self.root / "report"),
+            )[0],
+            2,
+        )
+
+    def test_ollama_manifest_html(self) -> None:
+        self.write("manifests/team/demo/latest", b'{"layers":[{"digest":"invalid"}]}')
+        page = self.root / "report.html"
+        code, out, _ = self.invoke(str(self.root), "--html", str(page), "--json", "-")
+        self.assertEqual(code, 1)
+        self.assertIn("REF-001", out)
+        self.assertIn("REF-001", page.read_text())
+
+    def test_snippet_position(self) -> None:
+        text = "a" * 100 + "{{ x.__class__ }}"
+        rule = gc.analyze_template_text(text, "test")[0][0]
+        self.assertEqual(rule.offset, text.index("__class__"))

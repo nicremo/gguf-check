@@ -1924,7 +1924,7 @@ def analyze_template_text(
     jinja_code = "\n".join(jinja_code_parts)
 
     # 3. Jinja2 SSTI / Python Sandbox Escape check (inside Jinja expressions or de-obfuscated text)
-    ssti_match = _TPL_SSTI_RE.search(jinja_code) or _TPL_SSTI_RE.search(norm_text)
+    ssti_match = _TPL_SSTI_RE.search(norm_text) or _TPL_SSTI_RE.search(jinja_code)
     if ssti_match:
         snippet = ssti_match.string[max(0, ssti_match.start() - 25):ssti_match.end() + 45]
         in_jinja = bool(_TPL_SSTI_RE.search(jinja_code))
@@ -3040,7 +3040,6 @@ def scan_gguf(
         res["gelesene_bytes"] = reader.bytes_read
         if not reader.check_stable():
             coverage["dateikopf"] = "unvollständig"
-        res["gelesene_bytes"] = reader.bytes_read
         return _finalize_artifact_result(res, findings, coverage)
 
     # 3. Validate Tensor Intervals (alignment, overlap, truncation, unknown types)
@@ -3186,7 +3185,7 @@ def scan_gguf(
         )
         res["bytes_hinter_letztem_tensor"] = None
     else:
-        coverage["dateiende"] = "vollständig" if deep else "Stichprobe"
+        coverage["dateiende"] = "vollständig"
         expected_eof = max_known_end
         trailing = reader.size - expected_eof
         res["expected_eof"] = expected_eof
@@ -6019,7 +6018,7 @@ def discover_candidates(
     """Walk roots safely, avoiding symlink loops, FIFOs and cloud hydration."""
     stats = DiscoveryStats()
     candidates: List[ScanCandidate] = []
-    by_dev_ino: Dict[Tuple[int, int], ScanCandidate] = {}
+    by_dev_ino: Dict[Tuple[int, int, str], ScanCandidate] = {}
     visited_dirs: Set[Tuple[int, int]] = set()
     deep = (mode == "deep")
     blob_map = ollama_blob_names or {}
@@ -6032,7 +6031,9 @@ def discover_candidates(
         source_tag: str,
         is_hf_link: bool = False,
     ) -> None:
-        key = (st.st_dev, st.st_ino)
+        # One blob may serve multiple config roles or refer to different sibling files.
+        identity = (st.st_dev, st.st_ino)
+        key = (*identity, os.path.abspath(shown) if fmt_hint == "hf_config" else "")
         display_name = blob_map.get(real, shown)
         if key in by_dev_ino:
             existing = by_dev_ino[key]
@@ -6045,7 +6046,7 @@ def discover_candidates(
             fmt_hint=fmt_hint,
             source_tag=source_tag,
             size=st.st_size,
-            dev_ino=key,
+            dev_ino=identity,
             is_hf_link=is_hf_link,
         )
         by_dev_ino[key] = cand
@@ -6274,11 +6275,16 @@ def scan_ollama_stores(
     extra_findings: List[RuleFinding] = []
     seen_stores: Set[str] = set()
 
+    def incomplete(model: str, reason: str) -> None:
+        tpl_results.append({"modell": model, "art": "manifest", "unvollstaendig": True,
+                            "verdaechtig": [], "hinweise": [reason], "regeln": []})
+
     for _, folder in roots:
         for store, folder_name in ((base, name) for base in (folder, os.path.join(folder, "models")) for name in ("manifests", "manifests-v2")):
             mroot = os.path.join(store, folder_name)
             broot = os.path.join(store, "blobs")
-            if not os.path.isdir(mroot) or os.path.islink(mroot) or os.path.islink(store) or is_cloud_sync_root(mroot):
+            if (is_cloud_sync_root(mroot) or is_unsafe_windows_path(mroot) or os.path.islink(store) or
+                    os.path.islink(mroot) or not os.path.isdir(mroot) or check_cloud_placeholder(mroot)):
                 continue
             rstore = os.path.realpath(mroot)
             if rstore in seen_stores:
@@ -6286,11 +6292,14 @@ def scan_ollama_stores(
             seen_stores.add(rstore)
             real_broot = os.path.realpath(broot) if os.path.isdir(broot) else ""
 
-            for dirpath, _, files in os.walk(mroot):
+            for dirpath, subdirs, files in os.walk(mroot):
+                subdirs[:] = [d for d in subdirs if not os.path.ismount(os.path.join(dirpath,d))
+                              and not check_cloud_placeholder(os.path.join(dirpath,d))]
                 for fn in sorted(files):
                     mp = os.path.join(dirpath, fn)
-                    man = _safe_read_small_json(mp)
-                    if not man:
+                    man = None if os.path.islink(mp) else _safe_read_small_json(mp)
+                    if man is None:
+                        incomplete(os.path.relpath(mp, mroot), L("Unreadable manifest", "Manifest nicht lesbar"))
                         continue
                     rel = os.path.relpath(mp, mroot).replace(os.sep, "/").split("/")
                     model_id = _ollama_repo("/".join(rel[:-1]))
@@ -6313,6 +6322,7 @@ def scan_ollama_stores(
 
                     layers = man.get("layers")
                     if not isinstance(layers, list):
+                        incomplete(model_name, L("Missing layer list", "Liste der Bestandteile fehlt"))
                         continue
                     if isinstance(man.get("config"), dict):
                         layers = layers + [man["config"]]
@@ -6340,7 +6350,9 @@ def scan_ollama_stores(
 
                         blob_file = os.path.join(broot, "sha256-" + dm.group(1))
                         real_blob = os.path.realpath(blob_file)
-                        if real_broot and not real_blob.startswith(real_broot + os.sep):
+                        if (not real_broot or os.path.islink(broot) or not real_blob.startswith(real_broot + os.sep)
+                                or not os.path.isfile(real_blob)):
+                            incomplete(model_name, L("Missing or inaccessible model component", "Modellbestandteil fehlt oder ist nicht zugänglich"))
                             continue
 
                         if media.endswith((".model", ".adapter", ".projector", ".draft")):
@@ -6355,6 +6367,7 @@ def scan_ollama_stores(
                                     raw_t = br.read_at(0, min(br.size, MAX_TEMPLATE_CHARS + 1))
                                 text = raw_t.decode("utf-8", errors="replace")
                             except Exception:
+                                incomplete(model_name, L("Could not read template", "Vorlage nicht lesbar"))
                                 continue
                             tf, t_strong, t_hints, t_sha, _ = analyze_template_text(text, f"Ollama {model_name} ({kind})")
                             tpl_results.append({
@@ -7227,6 +7240,9 @@ class TerminalUI:
 
         cov_parts = []
         samples = sum(any(str(v).startswith("Stichprobe") for v in r.get("abdeckung", {}).values()) for r in results)
+        missing_layers = sum(bool(o.get("unvollstaendig")) for o in ollama_tpls)
+        if missing_layers:
+            cov_parts.append(L(f"{missing_layers} incomplete Ollama checks", f"{missing_layers} unvollständige Ollama-Prüfungen"))
         if samples:
             cov_parts.append(L(f"{samples} sampled", f"{samples} per Stichprobe"))
         if disc_stats.skipped_permission:
@@ -7250,7 +7266,7 @@ class TerminalUI:
                 f"ACHTUNG: {total_alerts} auffällige/kritische Befunde oben in den Befundkarten prüfen! Betroffene Modelle NICHT starten.",
             )
             bcode = "31;1"
-        elif exit_code == 2 or sev_counts.get("UNKLAR", 0) or sev_counts.get("FEHLER", 0):
+        elif exit_code == 2 or missing_layers or disc_stats.skipped_permission or disc_stats.skipped_cloud or sev_counts.get("UNKLAR", 0) or sev_counts.get("FEHLER", 0):
             next_step = L(
                 "Scan incomplete. Check skipped targets and unreadable files before using them.",
                 "Prüfung unvollständig. Ausgelassene Ziele und nicht lesbare Dateien vor der Verwendung prüfen.",
@@ -7332,9 +7348,28 @@ def _wrap_cells(text: str, width: int) -> List[str]:
 # 10. JSON (V1.0 COMPATIBLE) & STANDALONE HTML REPORT EXPORTERS
 # =============================================================================
 
+def _missing_target(paths: Sequence[str], results: Sequence[Dict[str, Any]], layers: Sequence[Dict[str, Any]]) -> bool:
+    """Check each requested path independently of other successful scans."""
+    checked: Set[str] = set()
+    for row in results:
+        if row.get("status") != "FEHLER":
+            for name in [row.get("pfad"), row.get("datei"), *row.get("aliasse", [])]:
+                if name:
+                    checked.add(os.path.normcase(os.path.abspath(name)))
+    for path in paths:
+        base = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+        if any(f == base or f.startswith(os.path.join(base, "")) for f in checked):
+            continue
+        if layers and any(os.path.isdir(os.path.join(base, sub, name))
+                          for name in ("manifests", "manifests-v2") for sub in ("", "models")):
+            continue
+        return True
+    return False
+
+
 def _scan_failed(results: Sequence[Dict[str, Any]], layers: Sequence[Dict[str, Any]], explicit: bool,
                  strict: bool, stats: DiscoveryStats) -> bool:
-    if explicit and not layers and not any(r.get("status") != "FEHLER" for r in results):
+    if explicit and not any(not o.get("unvollstaendig") for o in layers) and not any(r.get("status") != "FEHLER" for r in results):
         return True
     return strict and bool(stats.skipped_permission or stats.skipped_cloud or
                            any(r.get("status") in ("UNKLAR", "FEHLER") for r in results)
@@ -7407,6 +7442,8 @@ def build_json_report(
             "bytes": total_bytes,
             "status": compat_counts,
             "schweregrade": sev_counts,
+            "ollama_unvollstaendig": sum(bool(o.get("unvollstaendig")) for o in ollama_tpls),
+            "stichproben": sum(any(str(v).startswith("Stichprobe") for v in r.get("abdeckung", {}).values()) for r in results),
             "ollama_auffaellig": sum(1 for o in ollama_tpls if o.get("verdaechtig")),
             "system_treffer": sum(1 for h in host_checks if h.status == "TREFFER"),
             "exitcode": exit_code,
@@ -7571,6 +7608,7 @@ def localize_json_report(data: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(o, dict):
             en_ollama.append({
                 "model": o.get("modell", ""),
+                "incomplete": bool(o.get("unvollstaendig")),
                 "kind": o.get("art", ""),
                 "sha256": o.get("sha256", ""),
                 "suspicious": o.get("verdaechtig", []),
@@ -7623,6 +7661,8 @@ def localize_json_report(data: Dict[str, Any]) -> Dict[str, Any]:
             "bytes": summ.get("bytes", 0),
             "status": {tr_sev(str(k)): v for k, v in (summ.get("status") or {}).items()},
             "severities": {tr_sev(str(k)): v for k, v in (summ.get("schweregrade") or {}).items()},
+            "ollama_incomplete": summ.get("ollama_unvollstaendig", 0),
+            "sampled_files": summ.get("stichproben", 0),
             "ollama_suspicious": summ.get("ollama_auffaellig", 0),
             "host_hits": summ.get("system_treffer", 0),
             "exit_code": summ.get("exitcode", 0),
@@ -7669,7 +7709,7 @@ def render_html_report(data: Dict[str, Any]) -> str:
         rules = layer.get("regeln", [])
         top = max(rules, key=lambda rule: rule["score"], default={})
         results.append({"datei": layer["modell"], "format": "Ollama", "regeln": rules,
-                        "schweregrad": top.get("schweregrad", "OK"), "risiko_score": top.get("score", 0)})
+                        "schweregrad": top.get("schweregrad", "UNKLAR" if layer.get("unvollstaendig") else "OK"), "risiko_score": top.get("score", 0)})
     sevs = data.get("zusammenfassung", {}).get("schweregrade", {})
     stat_d = data.get("statistik", {})
     host_d = data.get("system_pruefungen", [])
@@ -8939,6 +8979,8 @@ class GGUFCheckTUI:
                         or any(h.status == "TREFFER" for h in self.host_checks)
                     )
                     failed = _scan_failed(self.results, self.ollama_tpls, self.scan_target_kind in ("hf", "pfade"), self.strict, self.disc_stats)
+                    if self.scan_target_kind == "pfade":
+                        failed |= _missing_target([p for _, p in self.scan_roots], self.results, self.ollama_tpls)
                     self.exit_code = 130 if self.scan_interrupted else (1 if has_alert else (2 if failed else 0))
                     if self.opt_auto_export and not self.scan_interrupted:
                         self._do_export()
@@ -10128,8 +10170,10 @@ class GGUFCheckTUI:
         for ot in self.ollama_tpls[:20]:
             bad = bool(ot.get("verdaechtig"))
             st = self._c(f"[{tr_sev('AUFFÄLLIG')}]", "31;1") if bad else self._c("[OK]", "32")
+            if ot.get("unvollstaendig"):
+                st = self._c(f"[{tr_sev('UNKLAR')}]", "35")
             extra = ", ".join(ot.get("verdaechtig") or ot.get("hinweise") or [L("clean", "unauffällig")])
-            lines.append(f"  {st:<12} {ot.get('modell', '?')} ({ot.get('art', '')}): {escape_terminal(extra, max(16, cols - 44))}")
+            lines.append(f"  {st:<12} {escape_terminal(ot.get('modell', '?'))} ({ot.get('art', '')}): {escape_terminal(extra, max(16, cols - 44))}")
 
         lines.append("")
         lines.append(self._c(L("Model Origin Summary", "Herkunft der Modelle"), "96;1"))
@@ -10434,7 +10478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(L("Error: --workers must be between 1 and 16.", "Fehler: --workers muss zwischen 1 und 16 liegen."), file=sys.stderr)
         return 2
 
-    if args.json and args.html and args.json != "-" and os.path.abspath(args.json) == os.path.abspath(args.html):
+    if args.json and args.html and args.json != "-" and os.path.normcase(os.path.realpath(os.path.expanduser(args.json))) == os.path.normcase(os.path.realpath(os.path.expanduser(args.html))):
         print(L("Error: --json and --html cannot point to the same file.", "Fehler: --json und --html dürfen nicht auf dieselbe Datei zeigen."), file=sys.stderr)
         return 2
 
@@ -10716,6 +10760,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif not args.hf and not ui.quiet:
             ui.println("  " + L("No matching model or configuration files found.", "Keine passenden Modell- oder Konfigurationsdateien gefunden."))
 
+        failed_target = _missing_target(explicit_paths, results, ollama_tpls)
         hf_token = resolve_hf_token(args.token) if args.hf else None
         for repo in args.hf:
             if stop_event.is_set():
@@ -10726,6 +10771,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                 remote_res = scan_hf_remote(repo, token=hf_token, progress_cb=_hf_cb)
                 ui.clear_live()
+                if not any(r.get("status") != "FEHLER" for r in remote_res):
+                    failed_target = True
                 if not remote_res:
                     ui.println(f"  {ui.badge('HINWEIS')} {escape_terminal(repo, 60)}: " + L("no supported model files found in repo", "keine unterstützten Modelldateien im Repo gefunden"))
                 for rr in remote_res:
@@ -10735,6 +10782,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ui.show_file_line(rr)
             except Exception as exc:
                 ui.clear_live()
+                failed_target = True
                 err_res = {
                     "datei": repo, "pfad": repo, "format": "HF-Remote", "groesse": 0, "gelesene_bytes": 0,
                     "status": "FEHLER", "schweregrad": "FEHLER", "risiko_score": None,
@@ -10782,7 +10830,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         has_file_alert = any(r.get("status") == "AUFFÄLLIG" or r.get("schweregrad") in ("AUFFÄLLIG", "KRITISCH") for r in results)
         has_ollama_alert = any(o.get("verdaechtig") for o in ollama_tpls) or any(f.schweregrad in ("AUFFÄLLIG", "KRITISCH") for f in ollama_findings)
         has_host_alert = any(h.status == "TREFFER" for h in host_checks)
-        all_explicit_failed = _scan_failed(results, ollama_tpls, bool(explicit_local or args.hf), args.strict, disc_stats)
+        all_explicit_failed = failed_target or _scan_failed(results, ollama_tpls, bool(explicit_local or args.hf), args.strict, disc_stats)
 
         if interrupted:
             exit_code = 130
