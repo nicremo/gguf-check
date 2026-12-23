@@ -6372,6 +6372,7 @@ def scan_ollama_stores(
                     tensor_layer_count = 0
                     for layer in layers:
                         if not isinstance(layer, dict):
+                            incomplete(model_name, L("Invalid layer description", "Ungültige Beschreibung eines Bestandteils"))
                             continue
                         digest = str(layer.get("digest") or "")
                         media = str(layer.get("mediaType") or "")
@@ -6385,7 +6386,7 @@ def scan_ollama_stores(
                                 score=75,
                                 konfidenz="hoch",
                                 region=mp,
-                                beleg=f"Digest weicht von sha256:<64 hex> ab: {escape_terminal(digest, 80)}",
+                                beleg=L("Invalid SHA-256 reference", "Ungültige SHA-256-Referenz") + f" ({escape_terminal(digest, 80)})",
                                 bedeutung=L("Tampered digest can cause path traversal in the blob directory.", "Manipulierter Digest kann Pfadausbrüche im Blob-Ordner verursachen."),
                                 aktion=L("Do not trust this manifest; remove the model.", "Manifest nicht vertrauen und Modell entfernen."),
                             ))
@@ -6406,8 +6407,11 @@ def scan_ollama_stores(
                         elif media.endswith((".template", ".system", ".messages")):
                             kind = media.rsplit(".", 1)[-1]
                             try:
-                                with SafeFileReader(real_blob, byte_budget=MAX_TEMPLATE_CHARS + 1) as br:
-                                    raw_t = br.read_at(0, min(br.size, MAX_TEMPLATE_CHARS + 1))
+                                # A UTF-8 character may span four bytes. Apply the limit after decoding.
+                                limit = 4 * (MAX_TEMPLATE_CHARS + 1)
+                                with SafeFileReader(real_blob, byte_budget=limit) as br:
+                                    raw_t = br.read_at(0, min(br.size, limit))
+                                    clipped = br.size > len(raw_t)
                                 text = raw_t.decode("utf-8", errors="replace")
                             except Exception:
                                 incomplete(model_name, L("Could not read template", "Vorlage nicht lesbar"))
@@ -6416,7 +6420,8 @@ def scan_ollama_stores(
                             tpl_results.append({
                                 "modell": model_name,
                                 "art": kind,
-                                "sha256": t_sha[:16],
+                                "sha256": "" if clipped else t_sha[:16],
+                                "unvollstaendig": clipped or len(text) > MAX_TEMPLATE_CHARS,
                                 "verdaechtig": t_strong,
                                 "hinweise": t_hints,
                                 "regeln": [f.to_dict() for f in tf],
@@ -10218,7 +10223,7 @@ class GGUFCheckTUI:
         for ot in self.ollama_tpls[:20]:
             bad = bool(ot.get("verdaechtig"))
             st = self._c(f"[{tr_sev('AUFFÄLLIG')}]", "31;1") if bad else self._c("[OK]", "32")
-            if ot.get("unvollstaendig"):
+            if ot.get("unvollstaendig") and not bad:
                 st = self._c(f"[{tr_sev('UNKLAR')}]", "35")
             extra = ", ".join(ot.get("verdaechtig") or ot.get("hinweise") or [L("clean", "unauffällig")])
             lines.append(f"  {st:<12} {escape_terminal(ot.get('modell', '?'))} ({ot.get('art', '')}): {escape_terminal(extra, max(16, cols - 44))}")

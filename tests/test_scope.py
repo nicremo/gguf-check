@@ -147,3 +147,33 @@ class ScopeTests(OfflineCase):
         with patch.object(gc.os, "O_NOFOLLOW", 0, create=True):
             result = gc.scan_candidate_file(candidate, mode="only")
             self.assertEqual(result["status"], "FEHLER")
+
+    def test_multibyte_template_limit(self) -> None:
+        self.write("blobs/sha256-" + "a" * 64, ("ü" * 33).encode())
+        self.write(
+            "manifests/team/demo/latest",
+            json.dumps(
+                {
+                    "layers": [
+                        {
+                            "digest": "sha256:" + "a" * 64,
+                            "mediaType": "application/vnd.ollama.image.template",
+                        }
+                    ]
+                }
+            ).encode(),
+        )
+        with patch.object(gc, "MAX_TEMPLATE_CHARS", 32):
+            _, layers, rules = gc.scan_ollama_stores([("test", str(self.root))])
+        self.assertIn("COV-001", [r.id for r in rules])
+        self.assertTrue(layers[0]["unvollstaendig"])
+
+    def test_invalid_manifest_layers(self) -> None:
+        self.write("manifests/team/demo/latest", b'{"layers":[null]}')
+        self.write("good.gguf", gguf())
+        self.assertEqual(self.invoke(str(self.root), "--strict")[0], 2)
+
+    def test_digest_evidence_language(self) -> None:
+        self.write("manifests/team/demo/latest", b'{"layers":[{"digest":"bad"}]}')
+        _, _, rules = gc.scan_ollama_stores([("test", str(self.root))])
+        self.assertIn("Invalid", rules[0].beleg)
