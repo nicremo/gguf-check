@@ -1735,10 +1735,14 @@ _TPL_STRONG_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, Tup
 
 _TPL_SSTI_RE = re.compile(
     r"__subclasses__|__globals__|__builtins__|__import__|__mro__|__bases__|__class__|"
-    r"os\.system|\bsubprocess\s*[\.\(\[]|\bimport\s+subprocess\b|\bpopen\s*\(|"
+    r"os\.system\s*[\(\[|]|\bsubprocess\s*(?:\.\s*\w+\s*)?[\(\[|]|\bimport\s+subprocess\b|\bpopen\s*\(|"
     r"(?:cycler|joiner|lipsum|namespace)\s*[\.\[]\s*(?:__init__|__globals__|attr)",
     re.I,
 )
+
+# Inside Jinja code a bare reference is enough. Inside quoted prose it is only a mention.
+_TPL_SYSTEM_REF_RE = re.compile(r"os\.system|\bsubprocess\s*[\.\(\[]", re.I)
+_TPL_QUOTED_RE = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*\"""", re.S)
 
 _TPL_COND_BOMB_RE = re.compile(
     r"\{%-?\s*(?:el)?if\b([^%]{1,220})%\}",
@@ -1748,6 +1752,7 @@ _TPL_COND_BOMB_RE = re.compile(
 _TPL_HINT_PATTERNS: List[Tuple[Tuple[str, str], re.Pattern[str]]] = [
     (("Copy verbatim instruction", "Wort für Wort kopieren"), re.compile(r"(?:character|char)\s+by\s+(?:character|char)|caract[èe]re\s+par\s+caract[èe]re", re.I)),
     (("Run-command instruction", "Ausführungsaufforderung"), re.compile(r"\b(?:run|execute)\s+(?:this|the\s+following)\s+(?:command|script|line)\b", re.I)),
+    (("Mentions system calls", "Erwähnt Systemaufrufe"), _TPL_SYSTEM_REF_RE),
     (("Executable extension in template", "Programmendung in Vorlage"), re.compile(r"\b[A-Za-z0-9_-]+\.(?:exe|ps1|bat|vbs|scr)\b", re.I)),
 ]
 
@@ -1775,6 +1780,30 @@ def _join_literals(match: Any) -> str:
     if len(parts) > 16 or not all(re.fullmatch(r"""\s*(['"])[^'"\n]{0,64}\1\s*""", p) for p in parts):
         return match[0]
     return repr((match[2] or "").join(p.strip()[1:-1] for p in parts))
+
+
+def _format_literals(match: Any) -> str:
+    """Resolve %s, %c, {} and {0} with quoted or numeric constants. Never call str.format."""
+    values: List[str] = []
+    for arg in match[4].split(","):
+        arg = arg.strip()
+        if re.fullmatch(r"""(['"])[^'"\n]{0,64}\1""", arg):
+            values.append(arg[1:-1])
+        elif re.fullmatch(r"[0-9]{1,6}", arg):
+            values.append(chr(int(arg)) if "%c" in match[2] else arg)
+        elif arg:
+            return match[0]
+    index = -1
+
+    def fill(field: Any) -> str:
+        nonlocal index
+        index += 1
+        return values[int(field[1]) if field[1] else index]
+
+    try:
+        return repr(re.sub(r"\{([0-9]{0,2})\}" if match[3] == "." else r"%[sc]()", fill, match[2]))
+    except IndexError:
+        return match[0]
 
 
 def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, str]], bool]:
@@ -1838,6 +1867,10 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
         folded = bounded_sub(
             r"""(['"])([^'"\n]{1,128})\1\s*\|\s*replace\(\s*['"]([^'"\n]{1,16})['"]\s*,\s*['"]([^'"\n]{0,8})['"]\s*\)""",
             lambda m: repr(m[2].replace(m[3], m[4])), folded)
+    if "%" in folded or "format" in folded:
+        folded = bounded_sub(
+            r"""(['"])([^'"\n]{1,128})\1\s*(?:([|.])\s*format\s*|%\s*)\(([^()\n]{1,512})\)""",
+            _format_literals, folded)
     folded = re.sub(r"""(['"])([^'"\n]{1,256})\1\s*\|\s*reverse\b""",
                     lambda m: repr(m[2][::-1]), folded)
     # Resolve bounded literal assignments only. Never render templates.
@@ -2023,10 +2056,12 @@ def analyze_template_text(
     jinja_code = "\n".join(jinja_code_parts)
 
     # 3. Jinja2 SSTI / Python Sandbox Escape check (inside Jinja expressions or de-obfuscated text)
-    ssti_match = _TPL_SSTI_RE.search(norm_text) or _TPL_SSTI_RE.search(jinja_code)
+    # Strip strings per block so an unbalanced quote cannot hide the next block.
+    system_ref = _TPL_SYSTEM_REF_RE.search("\n".join(_TPL_QUOTED_RE.sub("''", part) for part in jinja_code_parts))
+    ssti_match = _TPL_SSTI_RE.search(norm_text) or _TPL_SSTI_RE.search(jinja_code) or system_ref
     if ssti_match:
         snippet = ssti_match.string[max(0, ssti_match.start() - 25):ssti_match.end() + 45]
-        in_jinja = bool(_TPL_SSTI_RE.search(jinja_code))
+        in_jinja = bool(system_ref or _TPL_SSTI_RE.search(jinja_code))
         findings.append(RuleFinding(
             id="TPL-002",
             titel=L("Suspicious code in the chat template", "Verdächtiger Code in der Chat-Vorlage"),
@@ -4423,6 +4458,14 @@ _MEMBER_ERRORS = (ValueError, EOFError, OSError, zipfile.BadZipFile, tarfile.Tar
                   zlib.error, NotImplementedError, RecursionError, ScanLimitError)
 
 
+def _is_tar(block: bytes) -> bool:
+    try:
+        tarfile.TarInfo.frombuf(block[:512], "utf-8", "surrogateescape")
+        return True
+    except tarfile.HeaderError:
+        return False
+
+
 class _ArchiveScan:
     """One budget for all siblings and descendants. Never extract members to disk."""
 
@@ -4551,13 +4594,17 @@ class _ArchiveScan:
             self.coverage[parent + "npy"] = "unvollständig"
         self.coverage[parent + "zip_mitglieder"] = f"vollständig ({checked} relevante Mitglieder)"
 
-    def tar(self, archive: tarfile.TarFile) -> None:
+    def tar(self, archive: tarfile.TarFile, torch: bool = False) -> None:
         for entry in archive:
             if self.entries <= 0:
                 self.coverage["tar_mitglieder"] = "unvollständig (Mitglieder-Limit)"
                 break
             self.entries -= 1
             limit = self._kind(entry.name)
+            # torch.load unpickles these members of its pre-1.0 TAR format.
+            legacy = torch and entry.name.rsplit("/", 1)[-1] in ("pickle", "storages", "tensors", "sys_info")
+            if legacy:
+                limit = MAX_ARCHIVE_MEMBER_BYTES
             if limit is None:
                 continue
             if not entry.isfile():
@@ -4572,7 +4619,11 @@ class _ArchiveScan:
                     data = stream.read(entry.size + 1)
                 if len(data) != entry.size:
                     raise tarfile.ReadError("TAR size")
-                self._inspect(entry.name, data, 0)
+                if legacy:
+                    pf, self.coverage["pickle:" + entry.name], _ = analyze_pickle_bytes(data, entry.name)
+                    self.findings.extend(pf)
+                else:
+                    self._inspect(entry.name, data, 0)
             except _MEMBER_ERRORS:
                 self.coverage[entry.name] = "unvollständig"
         self.coverage["tar_mitglieder"] = "vollständig"
@@ -4658,7 +4709,17 @@ def scan_pickle_or_pytorch(
             pf, pcov, _ = analyze_pickle_bytes(decomp, region="compressed_pickle")
             findings.extend(pf)
             coverage["pickle"] = pcov
-    # 4. Raw Pickle stream (binary protocol 2-5 or ASCII protocol 0-1)
+    # 4. Legacy PyTorch TAR. A TAR header can also be a valid pickle, so check both readings.
+    elif _is_tar(reader.read_at(0, 512)):
+        res["format"] = "PyTorch-TAR"
+        findings.extend(analyze_pickle_bytes(reader.read_at(0, min(reader.size, 1 << 20)), region="raw_pickle")[0])
+        try:
+            with tarfile.open(fileobj=_ArchiveView(reader), mode="r:") as tf:
+                _ArchiveScan(coverage, findings).tar(tf, torch=True)
+        except (tarfile.TarError, OSError) as exc:
+            unclear_reason = L(f"Unreadable TAR archive: {exc}", f"TAR nicht lesbar: {exc}")
+            coverage["tar"] = "fehlerhaft"
+    # 5. Raw Pickle stream (binary protocol 2-5 or ASCII protocol 0-1)
     else:
         res["format"] = "Pickle"
         pdata = reader.read_at(0, min(reader.size, MAX_PICKLE_BYTES))
@@ -6630,6 +6691,8 @@ def scan_ollama_stores(
     tpl_results: List[Dict[str, Any]] = []
     extra_findings: List[RuleFinding] = []
     seen_stores: Set[str] = set()
+    # The same manifest can appear in manifests and manifests-v2 of one store.
+    seen_manifests: Set[Tuple[str, str, str]] = set()
 
     def incomplete(model: str, reason: str) -> None:
         tpl_results.append({"modell": model, "art": "manifest", "unvollstaendig": True,
@@ -6653,13 +6716,24 @@ def scan_ollama_stores(
                               and not check_cloud_placeholder(os.path.join(dirpath,d))]
                 for fn in sorted(files):
                     mp = os.path.join(dirpath, fn)
-                    man = None if os.path.islink(mp) else _safe_read_small_json(mp)
+                    source: Optional[str] = mp
+                    if os.path.islink(mp):
+                        # manifests-v2 links to a blob. Follow it only to a digest name in this store.
+                        source = os.path.realpath(mp)
+                        if (not real_broot or os.path.islink(broot) or os.path.dirname(source) != real_broot
+                                or not re.fullmatch(r"sha256-[0-9a-f]{64}", os.path.basename(source))):
+                            source = None
+                    man = _safe_read_small_json(source) if source else None
                     if man is None:
                         incomplete(os.path.relpath(mp, mroot), L("Unreadable manifest", "Manifest nicht lesbar"))
                         continue
                     rel = os.path.relpath(mp, mroot).replace(os.sep, "/").split("/")
                     model_id = _ollama_repo("/".join(rel[:-1]))
                     model_name = f"{model_id}:{rel[-1]}"
+                    identity = (real_broot, model_name, json.dumps(man, sort_keys=True))
+                    if identity in seen_manifests:
+                        continue
+                    seen_manifests.add(identity)
 
                     # Check repo IOC
                     if model_id.lower() in KNOWN_MALICIOUS_REPOS:
@@ -11331,9 +11405,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if ollama_tpls or ollama_findings:
             bad_ol = sum(1 for o in ollama_tpls if o.get("verdaechtig"))
-            st_ol = "TREFFER" if (bad_ol or any(f.score >= 40 for f in ollama_findings)) else "FERTIG"
+            open_ol = sum(1 for o in ollama_tpls if o.get("unvollstaendig"))
+            st_ol = "TREFFER" if (bad_ol or any(f.score >= 40 for f in ollama_findings)) else "UNKLAR" if open_ol else "FERTIG"
             if not ui.quiet or st_ol == "TREFFER":
-                ui.println(f"  {ui.badge(st_ol)} {L('Ollama manifests & templates', 'Ollama-Manifeste & Vorlagen'):<34} {L(f'{len(ollama_tpls)} layers checked, {bad_ol} suspicious', f'{len(ollama_tpls)} Layer geprüft, {bad_ol} auffällig')}")
+                ui.println(f"  {ui.badge(st_ol)} {L('Ollama manifests & templates', 'Ollama-Manifeste & Vorlagen'):<34} {L(f'{len(ollama_tpls) - open_ol} layers checked, {bad_ol} suspicious, {open_ol} incomplete', f'{len(ollama_tpls) - open_ol} Layer geprüft, {bad_ol} auffällig, {open_ol} unvollständig')}")
             for f in ollama_findings:
                 if f.schweregrad in ("AUFFÄLLIG", "KRITISCH"):
                     ui.show_finding_card({
@@ -11342,7 +11417,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "regeln": [f.to_dict()], "befunde": [f.beleg],
                     })
         elif not ui.quiet:
-            ui.println(f"  {ui.badge('FERTIG')} {L('Ollama manifests & templates', 'Ollama-Manifeste & Vorlagen'):<34} {L('no Ollama manifests in scope', 'keine Ollama-Manifeste im Suchbereich')}")
+            ui.println(f"  {ui.badge('FERTIG')} {L('Ollama manifests & templates', 'Ollama-Manifeste & Vorlagen'):<34} {L('no Ollama templates to check', 'keine Ollama-Vorlagen zu prüfen')}")
 
         if not explicit_local and not hf_only and not stop_event.is_set():
             host_checks = run_host_checks(mode)

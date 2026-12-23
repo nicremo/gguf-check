@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import lzma
@@ -447,3 +448,61 @@ class Review(OfflineCase):
         self.assertTrue(row["abdeckung"]["pickle:run.pkl"].startswith("unvollständig"))
         self.assertTrue(row["abdeckung"]["zip_mitglieder"].startswith("unvollständig"))
         self.assertEqual(row["status"], "UNKLAR")
+
+    def test_format_literals(self) -> None:
+        for text in (
+            "{{ x|attr('%s%s'|format('__glo', 'bals__')) }}",
+            "{{ x|attr('%c%c%s'|format(95, 95, 'globals__')) }}",
+            "{{ x|attr('{1}{0}'.format('bals__', '__glo')) }}",
+            "{{ x|attr('%s%s' % ('__glo', 'bals__')) }}",
+        ):
+            self.assertIn("TPL-002", self.rules("a.jinja", text.encode()), text)
+        for text in ("{{ '%s: %s'|format('Role', 'User') }}", "{{ '{}{}{}'.format('a') }}", "{{ '%s'|format(m.role) }}"):
+            self.assertFalse(self.rules("a.jinja", text.encode()), text)
+
+    def test_system_call_mention(self) -> None:
+        for text, severity in (
+            ("{% set s = 'Prefer subprocess.run over os.system.' %}", "OK"),
+            ("{% set f = x.os.system %}{{ f('id') }}", "KRITISCH"),
+            ("{% set q = 'it\\'s' %}{% set f = x.os.system %}{{ f('id') }}", "KRITISCH"),
+            ("{% set q = ' %}{% set f = x.os.system %}{{ f('id') }}", "KRITISCH"),
+            ("{{ x.os.system('id') }}", "KRITISCH"),
+        ):
+            self.assertEqual(self.scan("a.jinja", text.encode())["schweregrad"], severity, text)
+
+    def test_legacy_tar(self) -> None:
+        def pack(**members: bytes) -> bytes:
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w") as archive:
+                for name, data in members.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            return stream.getvalue()
+
+        bad = b"cos\nfixture\n."
+        for member in ("pickle", "storages", "tensors"):
+            members = {"sys_info": b"N.", "pickle": b"N.", member: bad}
+            self.assertIn("PKL-001", self.rules("old.pt", pack(**members)), member)
+        self.assertEqual(self.scan("old.pt", pack(sys_info=b"N.", pickle=b"N."))["schweregrad"], "OK")
+        # The TAR member name itself can form a pickle stream.
+        self.assertIn("PKL-001", self.rules("old.pt", pack(**{"cos\nfixture\n.": b""})))
+
+    def test_ollama_v2_links(self) -> None:
+        def store(target: str) -> list[dict]:
+            text = b"never mention"
+            sha = hashlib.sha256(text).hexdigest()
+            self.write("blobs/sha256-" + sha, text)
+            data = json.dumps({"layers": [{"mediaType": "image.template", "digest": "sha256:" + sha}]}).encode()
+            self.write("manifests/registry.ollama.ai/library/demo/latest", data)
+            self.write(target, data)
+            link = self.root / "manifests-v2/ollama.com/library/demo/latest"
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.unlink(missing_ok=True)
+            link.symlink_to(self.root / target)
+            return gc.scan_ollama_stores([("test", str(self.root))])[1]
+
+        linked = store("blobs/sha256-" + "a" * 64)
+        self.assertEqual([r["unvollstaendig"] for r in linked], [False])
+        for outside in ("blobs/other", "elsewhere/sha256-" + "a" * 64):
+            self.assertEqual(sorted(r["unvollstaendig"] for r in store(outside)), [False, True], outside)
