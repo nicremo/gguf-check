@@ -819,6 +819,7 @@ def is_cloud_sync_root(path: str) -> bool:
     norm = os.path.normcase(os.path.abspath(path))
     home = os.path.normcase(os.path.expanduser("~"))
     if sys.platform == "darwin":
+        norm, home = norm.casefold(), home.casefold()
         for sub in (
             os.path.join(home, "library", "cloudstorage"),
             os.path.join(home, "library", "mobile documents"),
@@ -1351,7 +1352,7 @@ def scan_binary_region(
     # Decide windows: full stream in deep mode (within max_bytes), else head + interior + tail
     windows: List[Tuple[int, int]] = []
     cap = length if max_bytes is None else min(length, max_bytes)
-    if deep and length <= cap:
+    if length <= cap and (deep or max_bytes is not None):
         windows.append((start, length))
     elif length <= (2 << 20):
         windows.append((start, min(length, cap)))
@@ -2292,7 +2293,7 @@ def scan_zero_scale_blocks(
         if deep:
             ranges = [(0, n_blocks)]
         else:
-            max_blks_tensor = max(64, (1 << 20) // blk_sz)
+            max_blks_tensor = max(64, (2 << 20) // blk_sz)
             if n_blocks <= max_blks_tensor:
                 ranges = [(0, n_blocks)]
             else:
@@ -2311,7 +2312,7 @@ def scan_zero_scale_blocks(
         for r_start, r_count in ranges:
             done = 0
             while done < r_count and bytes_used < byte_cap:
-                max_chunk_blks = min(r_count - done, len(read_buf) // blk_sz, max(1, (byte_cap - bytes_used) // blk_sz))
+                max_chunk_blks = min(r_count - done, len(read_buf) // blk_sz, (byte_cap - bytes_used) // blk_sz)
                 if max_chunk_blks <= 0:
                     break
                 want = max_chunk_blks * blk_sz
@@ -2394,6 +2395,8 @@ def scan_zero_scale_blocks(
                         tensor_stream.extend(unused)
 
                 done += got_blks
+            if done < r_count and deep:
+                rep.mode = "unvollständig (Budget)"
 
         # Inspect collected zero-scale payload bytes of this tensor for recognizable content
         if len(tensor_stream) >= 16:
@@ -2591,6 +2594,8 @@ def _finalize_artifact_result(
     has_susp = any(f.schweregrad == "AUFFÄLLIG" for f in ordered) or max_score >= 40
     has_hint = any(f.schweregrad == "HINWEIS" for f in ordered) or max_score > 0
 
+    if not unclear_reason and any(v.startswith(("unvollständig", "eingeschränkt", "verschlüsselt", "fehlerhaft")) for v in coverage.values()):
+        unclear_reason = L("Part of this file could not be checked. See coverage.", "Teile der Datei konnten nicht geprüft werden. Details stehen unter Abdeckung.")
     if has_crit:
         sev = "KRITISCH"
         compat_status = "AUFFÄLLIG"
@@ -2802,7 +2807,7 @@ def scan_gguf(
     if gap_len > 0:
         pad_rep = scan_binary_region(
             reader, hdr.header_end, gap_len, "header_padding",
-            deep=deep, max_bytes=(64 << 20) if deep else (1 << 20),
+            deep=deep, max_bytes=(64 << 20) if deep else (8 << 20),
         )
         if pad_rep.nonzero_bytes > 0:
             is_exec = bool(pad_rep.verified_execs or pad_rep.yara_hits)
@@ -2823,18 +2828,21 @@ def scan_gguf(
                 bedeutung=L("Only zero bytes are allowed between the GGUF header and tensor weights.", "Zwischen GGUF-Kopf und Gewichten dürfen ausschließlich Nullbytes stehen."),
                 aktion=L("Do not use this model and isolate the file.", "Modell nicht nutzen und Datei isolieren."),
             ))
-    coverage["header_padding"] = "vollständig" if (gap_len <= (1 << 20) or deep) else "Stichprobe"
+    coverage["header_padding"] = "Stichprobe" if gap_len > 0 and pad_rep.sampled else "vollständig"
 
     # Handle 0-tensor metadata-only GGUF (still check trailing bytes!)
     if not hdr.tensors:
         res["hinweise"].append(L("No tensors (metadata-only file)", "keine Tensoren, nur Metadaten"))
         trailing_meta = reader.size - hdr.data_start
+        if trailing_meta < 0:
+            coverage["header_padding"] = "unvollständig"
         res["bytes_hinter_letztem_tensor"] = max(0, trailing_meta)
         if trailing_meta > 0:
             ov = scan_binary_region(
                 reader, hdr.data_start, trailing_meta, "metadata_eof_overlay",
                 deep=deep, max_bytes=(64 << 20) if deep else (2 << 20),
             )
+            coverage["dateiende"] = "Stichprobe" if ov.sampled else "vollständig"
             if ov.nonzero_bytes > 0:
                 findings.append(RuleFinding(
                     id="BIN-001" if (ov.verified_execs or ov.yara_hits) else "BIN-002",
@@ -2910,8 +2918,9 @@ def scan_gguf(
     if ts[0].rel_offset > 0:
         lead_rep = scan_binary_region(
             reader, hdr.data_start, ts[0].rel_offset, "leading_tensor_gap",
-            deep=deep, max_bytes=(32 << 20) if deep else (1 << 20),
+            deep=deep, max_bytes=(32 << 20) if deep else (8 << 20),
         )
+        coverage["leading_gap"] = "Stichprobe" if lead_rep.sampled else "vollständig"
         if lead_rep.nonzero_bytes > 0:
             findings.append(RuleFinding(
                 id="BIN-001" if (lead_rep.verified_execs or lead_rep.yara_hits) else "BIN-002",
@@ -2948,16 +2957,21 @@ def scan_gguf(
             if gap_scanned >= gap_budget:
                 coverage["tensor_luecken"] = "Stichprobe"
                 break
-            take = min(g_len, gap_budget - gap_scanned, (1 << 20) if deep else (64 << 10))
-            chunk = reader.read_at(g_start, take)
-            gap_scanned += len(chunk)
-            nz = len(chunk) - chunk.count(0)
-            if nz > 0:
-                dirty_gaps += 1
-                dirty_bytes += nz
-                desc, is_exec = describe_blob_verified(chunk[:4096])
-                if is_exec and len(gap_execs) < 3:
-                    gap_execs.append(f"{desc} @ Offset {g_start}")
+            take = min(g_len, gap_budget - gap_scanned)
+            if take < g_len:
+                coverage["tensor_luecken"] = "Stichprobe"
+            gap_scanned += take
+            dirty = False
+            for pos in range(g_start, g_start + take, 1 << 20):
+                chunk = reader.read_at(pos, min(1 << 20, g_start + take - pos))
+                nz = len(chunk) - chunk.count(0)
+                if nz:
+                    dirty_bytes += nz
+                    dirty = True
+                    desc, is_exec = describe_blob_verified(chunk.lstrip(b"\0")[:4096])
+                    if is_exec and len(gap_execs) < 3:
+                        gap_execs.append(f"{desc} @ Offset {pos}")
+            dirty_gaps += int(dirty)
         if "tensor_luecken" not in coverage:
             coverage["tensor_luecken"] = "vollständig"
         if dirty_gaps > 0:
@@ -2998,11 +3012,10 @@ def scan_gguf(
         if trailing > 0:
             ov = scan_binary_region(
                 reader, expected_eof, trailing, "eof_overlay",
-                deep=deep, max_bytes=(256 << 20) if deep else (4 << 20),
+                deep=deep, max_bytes=(256 << 20) if deep else (8 << 20),
                 progress_cb=progress_cb,
             )
-            if not ov.sampled:
-                coverage["dateiende"] = "vollständig"
+            coverage["dateiende"] = "Stichprobe" if ov.sampled else "vollständig"
             if ov.nonzero_bytes == 0:
                 if trailing > valid_pad:
                     findings.append(RuleFinding(
@@ -3709,7 +3722,15 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                 ))
 
     try:
-        for opcode, arg, pos in pickletools.genops(stream):
+        def streams() -> Iterable[Any]:
+            for _ in range(128):
+                if stream.tell() >= min(len(data), MAX_PICKLE_BYTES):
+                    return
+                yield from pickletools.genops(stream)
+            if stream.tell() < len(data):
+                raise ScanLimitError("Pickle stream limit")
+
+        for opcode, arg, pos in streams():
             ops += 1
             if ops > MAX_PICKLE_OPS:
                 coverage = "unvollständig (Op-Limit)"
@@ -3731,7 +3752,9 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
             if name in ("PROTO", "FRAME"):
                 continue
             elif name == "STOP":
-                break
+                stack.clear()
+                memo.clear()
+                continue
             elif name == "MARK":
                 stack.append(_MARK_SENTINEL)
             elif name in ("INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4",
@@ -3908,7 +3931,7 @@ def scan_pickle_or_pytorch(
         progress_cb(L("Scanning Pickle/PyTorch container", "Pickle/PyTorch-Container prüfen"))
 
     # 1. ZIP-based container (modern PyTorch .pt/.pth/.bin or .npz)
-    if head.startswith(b"PK\x03\x04"):
+    if head.startswith(b"PK\x03\x04") or (label.lower().endswith((".pt", ".bin", ".ckpt", ".pth", ".npz")) and b"PK\x05\x06" in reader.read_at(max(0, reader.size - 65557), 65557)):
         res["format"] = "PyTorch-ZIP" if not label.lower().endswith(".npz") else "NumPy-NPZ"
         try:
             with zipfile.ZipFile(reader._f, "r") as zf:
@@ -4012,7 +4035,7 @@ def scan_pickle_or_pytorch(
         pdata = reader.read_at(0, min(reader.size, MAX_PICKLE_BYTES))
         pf, pcov, ops = analyze_pickle_bytes(pdata, region="raw_pickle")
         findings.extend(pf)
-        coverage["pickle"] = pcov
+        coverage["pickle"] = pcov if len(pdata) == reader.size else "unvollständig (Budget)"
         if ops == 0:
             unclear_reason = L("No valid Pickle opcode stream found", "Kein gültiger Pickle-Opcode-Stream erkannt")
 
@@ -4606,7 +4629,7 @@ def scan_hdf5(
                 bedeutung=L("HDF5 Keras models with Lambda layers can run arbitrary code on load.", "HDF5-Keras-Modelle mit Lambda-Layern können beim Laden beliebigen Code ausführen."),
                 aktion=L("Load only with safe_mode=True or convert to Safetensors.", "Mit safe_mode=True prüfen oder in Safetensors konvertieren."),
             ))
-        coverage["hdf5_model_config"] = "eingeschränkt (kein voller HDF5-B-Tree-Parser)"
+        coverage["hdf5_model_config"] = "Stichprobe"
         res["hinweise"].append(L("HDF5 container checked; deep internal B-tree parsing limited without h5py", "HDF5-Container geprüft; tiefes Parsen interner model_config-Attribute ohne h5py eingeschränkt"))
 
     res["gelesene_bytes"] = reader.bytes_read
@@ -4631,7 +4654,7 @@ def scan_hf_config_or_template(
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Inspect HF/MLX tokenizer_config.json, chat_template.jinja, config.json, index.json, Modelfile."""
-    base = os.path.basename(reader.path).lower()
+    base = os.path.basename(label).lower()
     res: Dict[str, Any] = {
         "datei": label,
         "format": "HF/Runner-Konfiguration",
@@ -4665,13 +4688,13 @@ def scan_hf_config_or_template(
             aktion=L("Inspect this file manually.", "Datei manuell prüfen."),
         ))
 
-    if base.endswith(".jinja"):
+    if base.endswith((".jinja", ".j2")):
         res["format"] = "Chat-Vorlage (.jinja)"
         tf, _, _, sha, _ = analyze_template_text(text, base)
         findings.extend(tf)
         res["sha256"] = sha
         coverage["chat_vorlage"] = "vollständig" if not too_big else "unvollständig"
-    elif base == "modelfile":
+    elif base == "modelfile" or base.startswith("modelfile."):
         res["format"] = "Ollama Modelfile"
         # Extract TEMPLATE, SYSTEM, MESSAGE blocks (single or triple-quoted) and FROM/ADAPTER refs
         for m in re.finditer(
@@ -4685,7 +4708,7 @@ def scan_hf_config_or_template(
                 findings.extend(tf)
         for m in re.finditer(r"^\s*(FROM|ADAPTER)\s+(\S+)", text, re.I | re.M):
             ref = m.group(2).strip().strip('"').lower()
-            ref_base = ref.split(":", 1)[0]
+            ref_base = _ollama_repo(ref.split(":", 1)[0])
             if ref_base in KNOWN_MALICIOUS_REPOS or ref in KNOWN_MALICIOUS_REPOS:
                 findings.append(RuleFinding(
                     id="IOC-003",
@@ -4960,6 +4983,12 @@ def scan_archive_safe(
 def sniff_format_from_bytes(head: bytes, filename: str, file_size: int) -> Optional[str]:
     """Identify AI model format from magic bytes first, then filename extension."""
     low = os.path.basename(filename).lower()
+    if low.endswith((".dill", ".pickle")):
+        return "pickle"
+    if low.endswith(".j2") or low.startswith("modelfile."):
+        return "hf_config"
+    if head.startswith((b"7z\xbc\xaf\x27\x1c", b"STRATA\x00\x01")):
+        return "7z" if head.startswith(b"7z") else "Strata"
     if head.startswith(b"GGUF") and file_size >= 24:
         return "gguf"
     if head.startswith(b"\x89HDF\r\n\x1a\n"):
@@ -5153,7 +5182,7 @@ def scan_candidate_file(
                 res = _finalize_artifact_result(res, pe_findings, {"sha256_ioc": "vollständig"})
             else:
                 res = {
-                    "datei": label, "format": "Unbekannt", "groesse": reader.size,
+                    "datei": label, "format": fmt if fmt in ("7z", "Strata") else "Unbekannt", "groesse": reader.size,
                     "gelesene_bytes": reader.bytes_read, "befunde": [], "hinweise": [],
                 }
                 res = _finalize_artifact_result(res, [], {"format": L("unsupported", "nicht unterstützt")}, unclear_reason=L("Unsupported format", "Format nicht unterstützt"))
@@ -5542,7 +5571,7 @@ def discover_roots_for_mode(mode: str, explicit_paths: Sequence[str]) -> Tuple[L
             roots.append((L("Custom Path", "Expliziter Pfad"), exp))
         return roots, []
 
-    runner_roots = discover_runner_roots()
+    runner_roots = [(k, p) for k, p in discover_runner_roots() if not is_cloud_sync_root(p) and not check_cloud_placeholder(p)]
     if mode == "only":
         return runner_roots, []
 
@@ -5736,9 +5765,9 @@ def discover_candidates(
         want_probe = False
         fmt_hint = "auto"
 
-        if ext in MODEL_EXTENSIONS or low in MODEL_CONFIG_NAMES or low.endswith(MODEL_INDEX_SUFFIXES):
+        if ext in MODEL_EXTENSIONS or ext in (".dill", ".strata") or low in MODEL_CONFIG_NAMES or low.startswith("modelfile.") or low.endswith(MODEL_INDEX_SUFFIXES):
             want_probe = True
-        elif in_additional_tpl and ext == ".jinja":
+        elif in_additional_tpl and ext in (".jinja", ".j2"):
             want_probe = True
             fmt_hint = "hf_config"
         elif in_blobs and fname.startswith("sha256"):
@@ -5748,7 +5777,7 @@ def discover_candidates(
         elif deep and st.st_size >= 16:
             # Deep mode: sniff EVERY regular file >= 16 bytes for renamed AI formats!
             want_probe = True
-        elif explicit_mode and st.st_size >= 16 and not ext:
+        elif explicit_mode and (fpath == root or (st.st_size >= 16 and not ext)):
             want_probe = True
 
         if not want_probe:
@@ -5795,7 +5824,7 @@ def discover_candidates(
         except OSError:
             continue
 
-        if stat.S_ISREG(rst.st_mode):
+        if stat.S_ISREG(rst.st_mode) or stat.S_ISLNK(rst.st_mode):
             _consider_file(root, os.path.basename(root), source_tag, False, False)
             continue
 
@@ -5824,6 +5853,9 @@ def discover_candidates(
                     stats.skipped_special += 1
                     continue
                 if not stat.S_ISDIR(dst.st_mode):
+                    continue
+                if cur != root and (dst.st_dev != rst.st_dev or os.path.ismount(cur)):
+                    stats.skipped_system += 1
                     continue
                 dkey = (dst.st_dev, dst.st_ino)
                 if dkey in visited_dirs:
@@ -5895,6 +5927,10 @@ def discover_candidates(
 
 # --- Ollama Manifest & Template/System/Tensor-Layer Inspector ---
 
+def _ollama_repo(name: str) -> str:
+    return re.sub(r"^(?:registry\.ollama\.ai/|ollama\.com/)?(?:library/)?", "", name.lower())
+
+
 def scan_ollama_stores(
     roots: Sequence[Tuple[str, str]],
 ) -> Tuple[Dict[str, str], List[Dict[str, Any]], List[RuleFinding]]:
@@ -5908,15 +5944,12 @@ def scan_ollama_stores(
     seen_stores: Set[str] = set()
 
     for _, folder in roots:
-        cand_stores = [folder]
-        if os.path.isdir(os.path.join(folder, "models", "manifests")):
-            cand_stores.append(os.path.join(folder, "models"))
-        for store in cand_stores:
-            mroot = os.path.join(store, "manifests")
+        for store, folder_name in ((base, name) for base in (folder, os.path.join(folder, "models")) for name in ("manifests", "manifests-v2")):
+            mroot = os.path.join(store, folder_name)
             broot = os.path.join(store, "blobs")
-            if not os.path.isdir(mroot):
+            if not os.path.isdir(mroot) or os.path.islink(mroot) or os.path.islink(store) or is_cloud_sync_root(mroot):
                 continue
-            rstore = os.path.realpath(store)
+            rstore = os.path.realpath(mroot)
             if rstore in seen_stores:
                 continue
             seen_stores.add(rstore)
@@ -5929,7 +5962,7 @@ def scan_ollama_stores(
                     if not man:
                         continue
                     rel = os.path.relpath(mp, mroot).replace(os.sep, "/").split("/")
-                    model_id = "/".join(rel[:-1]).replace("registry.ollama.ai/library/", "")
+                    model_id = _ollama_repo("/".join(rel[:-1]))
                     model_name = f"{model_id}:{rel[-1]}"
 
                     # Check repo IOC
@@ -5950,6 +5983,8 @@ def scan_ollama_stores(
                     layers = man.get("layers")
                     if not isinstance(layers, list):
                         continue
+                    if isinstance(man.get("config"), dict):
+                        layers = layers + [man["config"]]
                     tensor_layer_count = 0
                     for layer in layers:
                         if not isinstance(layer, dict):
@@ -6009,6 +6044,11 @@ def scan_ollama_stores(
                             "hinweise": [L(f"Modern Ollama format with {tensor_layer_count} tensor layers", f"Neueres Ollama-Format mit {tensor_layer_count} Tensor-Layern (kein klassisches Einzel-GGUF)")],
                             "regeln": [],
                         })
+    for finding in extra_findings:
+        if finding.id in ("REF-001", "IOC-003"):
+            tpl_results.append({"modell": finding.region, "art": "manifest",
+                                "verdaechtig": [finding.titel], "hinweise": [],
+                                "regeln": [finding.to_dict()]})
     return blob_names, tpl_results, extra_findings
 
 
@@ -6817,6 +6857,9 @@ class TerminalUI:
         total_alerts = alert_files + alert_ollama + alert_host
 
         cov_parts = []
+        samples = sum(any(str(v).startswith("Stichprobe") for v in r.get("abdeckung", {}).values()) for r in results)
+        if samples:
+            cov_parts.append(L(f"{samples} sampled", f"{samples} per Stichprobe"))
         if disc_stats.skipped_permission:
             cov_parts.append(f"{fmt_int(disc_stats.skipped_permission)} " + L("no read access", "ohne Leserecht"))
         if disc_stats.skipped_cloud:
@@ -6838,10 +6881,10 @@ class TerminalUI:
                 f"ACHTUNG: {total_alerts} auffällige/kritische Befunde oben in den Befundkarten prüfen! Betroffene Modelle NICHT starten.",
             )
             bcode = "31;1"
-        elif sev_counts.get("UNKLAR", 0) or sev_counts.get("FEHLER", 0):
+        elif exit_code == 2 or sev_counts.get("UNKLAR", 0) or sev_counts.get("FEHLER", 0):
             next_step = L(
-                "No known malware patterns detected, but some files were unclear or unreadable.",
-                "Keine bekannten Schad-Muster erkannt, aber einzelne Dateien waren unklar oder nicht lesbar.",
+                "Scan incomplete. Check skipped targets and unreadable files before using them.",
+                "Prüfung unvollständig. Ausgelassene Ziele und nicht lesbare Dateien vor der Verwendung prüfen.",
             )
             bcode = "35;1"
         else:
@@ -6919,6 +6962,15 @@ def _wrap_cells(text: str, width: int) -> List[str]:
 # =============================================================================
 # 10. JSON (V1.0 COMPATIBLE) & STANDALONE HTML REPORT EXPORTERS
 # =============================================================================
+
+def _scan_failed(results: Sequence[Dict[str, Any]], layers: Sequence[Dict[str, Any]], explicit: bool,
+                 strict: bool, stats: DiscoveryStats) -> bool:
+    if explicit and not layers and not any(r.get("status") != "FEHLER" for r in results):
+        return True
+    return strict and bool(stats.skipped_permission or stats.skipped_cloud or
+                           any(r.get("status") in ("UNKLAR", "FEHLER") for r in results)
+                           or any(o.get("unvollstaendig") for o in layers))
+
 
 def build_json_report(
     *,
@@ -7207,6 +7259,14 @@ def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[st
     if os.path.islink(abs_target):
         raise ValueError(L(f"Report path must not be a symlink: {target_path}", f"Berichtsziel darf kein Symlink sein: {target_path}"))
     real_target = os.path.realpath(abs_target)
+    if os.path.exists(abs_target) and real_target not in scanned_realpaths:
+        # Only replace an earlier report, never a sidecar, manifest or other input.
+        with SafeFileReader(abs_target, byte_budget=4096) as previous:
+            prefix = previous.read_at(0, 4096)
+        prior_json = prefix.startswith(b'{\n  "schema_version":') and b'": "gguf_check.py ' in prefix[:240]
+        prior_html = prefix.lower().startswith(b"<!doctype html") and b"<title>gguf-check" in prefix.lower()
+        if not (prior_json or prior_html):
+            raise ValueError(L("Choose a new report filename.", "Bitte einen neuen Berichtsnamen wählen."))
     if real_target in scanned_realpaths:
         raise ValueError(L(f"Report path collides with a scanned input file: {target_path}", f"Berichtsziel kollidiert mit einer geprüften Eingabedatei: {target_path}"))
     parent = os.path.dirname(abs_target) or "."
@@ -7227,7 +7287,12 @@ def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[st
 def render_html_report(data: Dict[str, Any]) -> str:
     """Render a self-contained dark-mode + light-print HTML security report (strictly escaped)."""
     e = lambda s: html_mod.escape(str(s), quote=True)
-    results = data.get("dateien", [])
+    results = list(data.get("dateien", []))
+    for layer in data.get("ollama_vorlagen", []):
+        rules = layer.get("regeln", [])
+        top = max(rules, key=lambda rule: rule["score"], default={})
+        results.append({"datei": layer["modell"], "format": "Ollama", "regeln": rules,
+                        "schweregrad": top.get("schweregrad", "OK"), "risiko_score": top.get("score", 0)})
     sevs = data.get("zusammenfassung", {}).get("schweregrade", {})
     stat_d = data.get("statistik", {})
     host_d = data.get("system_pruefungen", [])
@@ -7988,6 +8053,7 @@ class GGUFCheckTUI:
         self.max_file_seconds = max_file_seconds
         self.max_zero_scale_mb = max_zero_scale_mb
         self.hf_token = hf_token
+        self.strict = False
 
         if _CLOUD_GUARD_STATE[0] == "uninit":
             init_platform_cloud_guard()
@@ -8232,7 +8298,7 @@ class GGUFCheckTUI:
                     try:
                         rlist = scan_hf_remote(
                             repo,
-                            token=self.hf_token,
+                            token=resolve_hf_token(self.hf_token),
                             progress_cb=lambda s, r=repo: q.put(("active", (r, s, 0))),
                         )
                         if rlist:
@@ -8242,7 +8308,7 @@ class GGUFCheckTUI:
                         else:
                             q.put(("result", {
                                 "datei": repo, "pfad": repo, "format": "HF-Remote", "groesse": 0,
-                                "gelesene_bytes": 0, "status": "OK", "schweregrad": "HINWEIS",
+                                "gelesene_bytes": 0, "status": "FEHLER", "schweregrad": "FEHLER",
                                 "risiko_score": 0, "befunde": [],
                                 "hinweise": [L("No supported model files found in repo", "Keine unterstützten Modell-Dateien im Repo gefunden")],
                                 "regeln": [], "abdeckung": {"remote": "vollständig"},
@@ -8473,7 +8539,8 @@ class GGUFCheckTUI:
                         or any(f.schweregrad in ("AUFFÄLLIG", "KRITISCH") for f in self.ollama_findings)
                         or any(h.status == "TREFFER" for h in self.host_checks)
                     )
-                    self.exit_code = 130 if self.scan_interrupted else (1 if has_alert else 0)
+                    failed = _scan_failed(self.results, self.ollama_tpls, self.scan_target_kind in ("hf", "pfade"), self.strict, self.disc_stats)
+                    self.exit_code = 130 if self.scan_interrupted else (1 if has_alert else (2 if failed else 0))
                     if self.opt_auto_export and not self.scan_interrupted:
                         self._do_export()
                     else:
@@ -8572,6 +8639,9 @@ class GGUFCheckTUI:
     # -------------------- REPORT EXPORT --------------------
 
     def _do_export(self) -> None:
+        if self.scan_active:
+            self.exp_message = L("Wait for the scan to finish.", "Bitte das Ende der Prüfung abwarten.")
+            return
         if not self.exp_html and not self.exp_json:
             self.exp_message = L("Select at least HTML or JSON.", "Bitte mindestens HTML oder JSON aktivieren.")
             self.exp_is_error = True
@@ -9790,6 +9860,7 @@ def run_tui_app(
     max_file_seconds: float = 120.0,
     max_zero_scale_mb: int = 256,
     hf_token: Optional[str] = None,
+    strict: bool = False,
     initial_mode: Optional[str] = None,
     initial_paths: Optional[List[str]] = None,
     initial_hf: Optional[List[str]] = None,
@@ -9807,6 +9878,7 @@ def run_tui_app(
             initial_paths=initial_paths,
             initial_hf=initial_hf,
         )
+        app.strict = strict
         last_size = term.size()
         dirty = True
         while app.running:
@@ -9901,6 +9973,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument("pfade", metavar="PATH", nargs="*", help=L("Optional files or folders to scan instead of automatic discovery.", "Optionale Dateien oder Ordner. Begrenzt die Suche auf genau diese Ziele."))
+    ap.add_argument("--strict", action="store_true", help=L("Exit 2 on incomplete or unclear scans.", "Bei unvollständiger oder unklarer Prüfung mit Code 2 beenden."))
+    ap.add_argument("--quick", action="store_true", help=L("Select only mode.", "Only-Modus wählen."))
     mode_grp = ap.add_mutually_exclusive_group()
     mode_grp.add_argument("--mode", choices=("only", "standard", "deep"), help=L("Scan mode: only, standard or deep.", "Scanmodus: only, standard oder deep."))
     mode_grp.add_argument("--only", action="store_true", help=L("Only Scan: fast check of local AI runner folders.", "Only Scan: nur die relevantesten KI-Runner-Ordner."))
@@ -9946,6 +10020,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.lang_en:
         set_language("en")
 
+    if args.quick and (args.deep or args.standard or args.mode in ("standard", "deep")):
+        print(L("--quick requires only mode.", "--quick setzt den Only-Modus voraus."), file=sys.stderr)
+        return 2
     if args.workers < 1 or args.workers > 16:
         print(L("Error: --workers must be between 1 and 16.", "Fehler: --workers muss zwischen 1 und 16 liegen."), file=sys.stderr)
         return 2
@@ -9955,7 +10032,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     cloud_guard = init_platform_cloud_guard()
-    explicit_mode_flag = args.mode or ("only" if args.only else ("deep" if args.deep else ("standard" if args.standard else None)))
+    explicit_mode_flag = args.mode or ("only" if args.only or args.quick else ("deep" if args.deep else ("standard" if args.standard else None)))
     explicit_paths: List[str] = list(args.pfade)
 
     if args.tui:
@@ -9968,7 +10045,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 workers=args.workers,
                 max_file_seconds=args.max_file_seconds,
                 max_zero_scale_mb=args.max_zero_scale_mb,
-                hf_token=resolve_hf_token(args.token),
+                hf_token=args.token,
+                strict=args.strict,
                 initial_mode=explicit_mode_flag,
                 initial_paths=explicit_paths,
                 initial_hf=list(args.hf),
@@ -10284,7 +10362,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         has_file_alert = any(r.get("status") == "AUFFÄLLIG" or r.get("schweregrad") in ("AUFFÄLLIG", "KRITISCH") for r in results)
         has_ollama_alert = any(o.get("verdaechtig") for o in ollama_tpls) or any(f.schweregrad in ("AUFFÄLLIG", "KRITISCH") for f in ollama_findings)
         has_host_alert = any(h.status == "TREFFER" for h in host_checks)
-        all_explicit_failed = bool(explicit_local and results and all(r.get("status") == "FEHLER" for r in results))
+        all_explicit_failed = _scan_failed(results, ollama_tpls, bool(explicit_local or args.hf), args.strict, disc_stats)
 
         if interrupted:
             exit_code = 130
