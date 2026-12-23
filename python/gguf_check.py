@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gguf_check.py - Cross-platform local AI model security scanner (v2.0).
+"""gguf_check.py - Cross-platform local AI model security scanner (v2.2.0).
 
 Inspects local AI/LLM model files, chat templates, runner configurations and
 host indicators on macOS, Linux and Windows without ever loading a model,
@@ -10,9 +10,9 @@ Scan modes:
               Hugging Face / MLX Cache, Jan, GPT4All, Msty, ComfyUI, etc.)
   --standard  Default mode: runner folders + user model folders + Downloads +
               external volumes + zero-scale sampling + host IOC checks
-  --deep      Full-device deep scan across all mounted local drives with
-              content-based magic sniffing, full slack/overlay carving,
-              full zero-scale analysis, SHA-256 IOC matching and archive depth
+  --deep      Search eligible local drives with
+              content-based magic sniffing, bounded gap and overlay checks,
+              zero-scale analysis, SHA-256 matching and archive inspection
 
 Standard library only (Python 3.8+), strictly read-only on scanned files.
 """
@@ -58,9 +58,9 @@ import zipfile
 import zlib
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "2.1 (2026-12-01)"
+VERSION = "2.2.0 (2026-12-23)"
 SCHEMA_VERSION = 2
-USER_AGENT = "gguf-check/2.1"
+USER_AGENT = "gguf-check/2.2.0"
 
 # Active UI/output language: "en" by default, "de" when invoked with -de / --de
 _LANG: str = "en"
@@ -2065,7 +2065,7 @@ def analyze_template_text(
 
 
 # =============================================================================
-# 6. GGUF DEEP FORENSIC ENGINE (V2/V3, ALL 36 TYPES, ZERO-SCALE, UNUSED BPE)
+# 6. GGUF DEEP FORENSIC ENGINE (V2/V3, 37 TYPES PLUS ONE FORK TYPE, ZERO-SCALE, UNUSED BPE)
 # =============================================================================
 
 @dataclass
@@ -3283,7 +3283,7 @@ def scan_gguf(
             aktion=L("Do NOT run this model. If already used: disconnect from network, check Step 4 Host IOCs, and rotate passwords from another device.", "Modell NICHT öffnen. Falls bereits geladen: Gerät vom Netz trennen, Host-Spuren prüfen und Passwörter von einem Zweitgerät ändern."),
         ))
 
-    # 7. Zero-Scale Steganography Check (standard = deterministic sample, deep = full scan)
+    # 7. Zero-Scale Steganography Check (standard = deterministic sample, deep = extended checks within budget)
     if not reader.remote and mode in ("standard", "deep"):
         if progress_cb:
             progress_cb(L("Checking zero-scale weight blocks", "Zero-Scale-Gewichtsblöcke prüfen"))
@@ -8512,7 +8512,7 @@ _SEV_ORDER: Dict[str, int] = {
 
 
 class GGUFCheckTUI:
-    """Full-screen interactive TUI for GGUF-Check 2.1 (3-row card grid + linear stepper flow)."""
+    """Full-screen interactive TUI for GGUF-Check 2.2.0 (3-row card grid + linear stepper flow)."""
 
     # Card indices:
     # Row 1 (3 equal hero cards):  0=only, 1=standard, 2=deep
@@ -9799,9 +9799,9 @@ class GGUFCheckTUI:
         c_deep = _hero_card(
             2,
             L("3 · DEEP SCAN", "3 · DEEP SCAN"),
-            L("Full Device", "Komplettes Gerät"),
+            L("Local drives", "Lokale Laufwerke"),
             "35;1",
-            [L("All local drives, renamed files, deep weights & SHA-256.", "Alle Laufwerke, Sniffing, volle Gewichte & SHA-256.")],
+            [L("Renamed files, more weight checks and SHA-256.", "Umbenannte Dateien, mehr Gewichtsprüfungen und SHA-256.")],
             L(f"Local drives: {n_vols}", f"Lokale Laufwerke: {n_vols}"),
             w3, 1 + w1 + 1 + w2 + 1,
         )
@@ -9909,7 +9909,7 @@ class GGUFCheckTUI:
         labels = [
             (0, "1 · ONLY SCAN", L("AI apps only", "Nur KI-Apps")),
             (1, "2 · STANDARD ★", L("Recommended", "Empfohlen")),
-            (2, "3 · DEEP SCAN", L("Full device", "Alle Laufwerke")),
+            (2, "3 · DEEP SCAN", L("Local drives", "Lokale Laufwerke")),
             (3, L("4 · CUSTOM PATH", "4 · EIGENER PFAD"), truncate_middle(escape_terminal(self.custom_path_input, 0), 22)),
             (4, "5 · HUGGING FACE", self.hf_repo_input or "owner/repo"),
             (5, L("6 · SELF-TEST", "6 · SELBSTTEST"), L("15 offline checks", "15 Offline-Tests")),
@@ -10454,7 +10454,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "  gguf-check -de                            Launch full-screen interactive TUI (German)\n"
             "  gguf-check --only                         Fast scan: Ollama, LM Studio, HF, ComfyUI...\n"
             "  gguf-check --standard                     AI apps + Downloads + external drives + host IOCs\n"
-            "  gguf-check --deep                         Full device scan + magic sniffing + SHA-256\n"
+            "  gguf-check --deep                         Local drives + renamed files + SHA-256\n"
             "  gguf-check /path/to/models                Scan a specific folder or file\n"
             "  gguf-check --hf owner/repo                Inspect Hugging Face repo without downloading\n"
             "  gguf-check --self-test                    Run isolated offline self-test (20 checks)\n",
@@ -10462,7 +10462,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "  gguf-check -de                            Interaktive Vollbild-TUI auf Deutsch starten\n"
             "  gguf-check --only -de                     Schnell-Scan: Ollama, LM Studio, HF, ComfyUI...\n"
             "  gguf-check --standard -de                 KI-Ordner + Downloads + externe Laufwerke + Host-IOCs\n"
-            "  gguf-check --deep -de                     Komplettes Gerät + Magic-Sniffing + SHA-256\n"
+            "  gguf-check --deep -de                     Lokale Laufwerke + umbenannte Dateien + SHA-256\n"
             "  gguf-check /pfad/zu/modellen -de          Nur diesen Ordner oder diese Datei prüfen\n"
             "  gguf-check --hf besitzer/repo -de         Hugging-Face-Repo ohne Download prüfen\n"
             "  gguf-check --self-test -de                Isolierten Offline-Selbsttest ausführen\n",
@@ -10475,7 +10475,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--mode", choices=("only", "standard", "deep"), help=L("Scan mode: only, standard or deep.", "Scanmodus: only, standard oder deep."))
     mode_grp.add_argument("--only", action="store_true", help=L("Only Scan: fast check of local AI runner folders.", "Only Scan: nur die relevantesten KI-Runner-Ordner."))
     mode_grp.add_argument("--standard", action="store_true", help=L("Standard Scan (default in CLI mode).", "Standard Scan (Vorgabe im CLI-Modus)."))
-    mode_grp.add_argument("--deep", action="store_true", help=L("Deep Scan: full device, magic sniffing, zero-scale, SHA-256.", "Deep Scan: komplettes Gerät, Magic-Sniffing, volle Tiefenprüfung."))
+    mode_grp.add_argument("--deep", action="store_true", help=L("Deep Scan: search local drives, check renamed files, more weights and SHA-256.", "Deep Scan: lokale Laufwerke durchsuchen, umbenannte Dateien, mehr Gewichte und SHA-256 prüfen."))
     ap.add_argument("--tui", "-i", "--interactive", dest="tui", action="store_true", help=L("Launch full-screen interactive TUI (mouse, filter, inspector & export).", "Interaktive Vollbild-TUI (Maus, Filter, Inspektor & Export) starten."))
     ap.add_argument("--de", dest="lang_de", action="store_true", help=L("Switch all output and TUI to German (also accepts -de).", "Gesamte Ausgabe und TUI auf Deutsch umschalten (auch -de)."))
     ap.add_argument("--en", dest="lang_en", action="store_true", help=L("Use English output (default).", "Englische Ausgabe verwenden (Standard)."))
@@ -10613,7 +10613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif mode == "deep":
             mode_label = "DEEP SCAN"
             target_kind = "automatisch"
-            scope_desc = L("Full device (all local drives + magic sniffing + full gap/zero-scale + SHA-256)", "Gesamtes Gerät (alle lokalen Laufwerke + Magic-Sniffing + volle Lücken/Zero-Scale + SHA-256)")
+            scope_desc = L("Local drives (renamed files, extended gap and weight checks, SHA-256)", "Lokale Laufwerke (umbenannte Dateien, mehr Lücken und Gewichte, SHA-256)")
             effective_mode_json = "deep"
         else:
             mode_label = "STANDARD SCAN"

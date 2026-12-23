@@ -1,86 +1,74 @@
 # gguf-check
 
-> **Experimental script** to scan local LLM files for hidden malware. Built after five poisoned GGUF models were found on Hugging Face in November 2026 (Malspark report). No guarantee: it detects the known tricks and structural anomalies, not every possible backdoor.
->
-> Video (German): [In lokaler KI wurde ein Virus gefunden](https://youtu.be/SbnDxl5erLA)
+> **Experimental** static scanner for local model files on macOS, Linux and Windows. An OK result means the selected checks found no warning signs. It cannot certify a model as safe.
 
-Cross-platform security scanner for local AI models (macOS, Linux, Windows). Inspects **GGUF**, **Safetensors**, **PyTorch/Pickle**, **ONNX**, **Keras**, **HDF5**, **Hugging Face / MLX configs**, **Ollama manifests/templates**, and **host IOCs** with an interactive full-screen terminal UI (TUI).
+Built after the November 2026 Malspark report. [Watch the German video](https://youtu.be/SbnDxl5erLA).
 
-- **100% read-only & offline:** Never loads, runs, or executes any AI model, chat template, or pickle payload. Zero network calls during local scans (only `--hf` connects to `huggingface.co`).
-- **Cloud-safe:** Never hydrates iCloud Drive or OneDrive placeholders (macOS `setiopolicy_np` + `SF_DATALESS`, Windows `RECALL_ON_DATA_ACCESS`/`OFFLINE`, Linux virtual/network mount filters).
-- **Zero dependencies:** Pure Python 3.8+ standard library engine wrapped in a lightweight Node launcher.
+## Quick start
 
-## Quick Start
+Run `npx gguf-check` in a terminal for the English interface or `npx gguf-check -de` for German. Use the arrow keys or mouse to select a card. Press Enter to start, then review Findings, System and Export. For a global installation, run `npm install -g gguf-check`.
 
-Run directly via `npx` (no installation needed):
+Python 3.8+ is required. The scanner is one [Python file](python/gguf_check.py) and uses only the standard library. Run it directly without npm or Node.js:
 
-```bash
-npx gguf-check          # Opens the interactive full-screen TUI in English
-npx gguf-check -de      # Opens the interactive full-screen TUI in German
+```sh
+python3 python/gguf_check.py --only /path/to/models
+python3 python/gguf_check.py --self-test
 ```
 
-Or install globally:
+The optional npm launcher needs Node.js 16+ and Python on PATH. Windows also supports `py -3`. Set `GGUF_CHECK_PYTHON` to an interpreter path to override discovery. An invalid override stops the launcher.
 
-```bash
-npm install -g gguf-check
-gguf-check              # English TUI (default)
-gguf-check -de          # German TUI
+## Choose a scan
+
+| Mode | Automatic discovery | Inspection |
+| --- | --- | --- |
+| `--only` or `--quick` | Known runner folders, including Ollama, LM Studio, Hugging Face, MLX, llama.cpp and ComfyUI | Fast structural and template checks. No host checks. |
+| `--standard` | Adds user model folders, Downloads and eligible external drives | Includes weight samples and host checks. Default CLI mode. |
+| `--deep` | Searches eligible local drives and looks for renamed files by content | More extensive checks, including SHA-256 for local GGUF and Safetensors files. Can take a long time. |
+
+**Pass paths to limit the scope.** Explicit paths replace automatic discovery and skip host checks. A deep scan of a single file is often more useful than scanning every drive.
+
+```sh
+gguf-check --only /path/to/models
+gguf-check --deep /path/to/model.gguf
+gguf-check --strict --json - /path/to/model.gguf
+gguf-check -de --json report.json --html report.html /path/to/models
+gguf-check --hf owner/repo
+gguf-check --self-test
+gguf-check --help
 ```
 
-## Interactive TUI
+The offline CLI self-test runs 20 checks. The interactive self-test uses 15 sample files. For the development suite, run `python3 -B -m unittest discover` from the repository root. Some tests use Node.js, POSIX terminals or symbolic links.
 
-Launching `gguf-check` (or `gguf-check -de`) in a terminal opens the guided 5-step TUI (`1 Start › 2 Scan › 3 Findings › 4 System › 5 Export`):
+## Interpret the result
 
-- **Row 1 (Primary Scan Modes):**
-  - `1 · ONLY SCAN` - Fast scan of local AI app folders (Ollama, LM Studio, Hugging Face/MLX, llama.cpp, Jan, ComfyUI, GPT4All, Msty, AnythingLLM, Draw Things, Cherry Studio).
-  - `2 · STANDARD ★` - Recommended: AI apps + Downloads + external drives + host malware checks (IOCs, persistence, `OLLAMA_HOST`, MCP configs).
-  - `3 · DEEP SCAN` - Full device scan across local drives with magic-byte sniffing for renamed models, full zero-scale weight checks, and SHA-256 IOC matching.
-- **Row 2:** `4 · CUSTOM FOLDER OR FILE` - Scan any single folder or model file.
-- **Row 3:** `5 · HUGGING FACE REPO` (inspect remote repos without full download) and `6 · SELF-TEST (OFFLINE)` (verify all 15 built-in detectors safely in ~1 second).
+| Exit | Meaning |
+| --- | --- |
+| 0 | No alert. May include information, partial checks or unclear results. |
+| 1 | A suspicious or critical finding, including an Ollama or host alert. Alerts take precedence over incomplete scan results. |
+| 2 | Usage, scan or export error. Also returned when an explicit target cannot be checked at all, including an empty target or a failed remote request. |
+| 127 | The Node launcher could not find a usable interpreter. |
+| 130 | Interrupted with Ctrl+C. |
 
-Navigate cards with arrow keys or mouse clicks, press `Enter` to start, and move cleanly through `Findings › System › Export` with `←` / `→` or the top workflow bar.
+Use **`--strict`** for automation. It also returns 2 for unclear results, file or host errors, incomplete Ollama layers and recorded cloud or permission skips. A planned sample can still pass. Check coverage and the summary before relying on a result. An unknown Pickle reference is informational. A call to an unknown target is unclear.
 
-## CLI Usage
+JSON keeps schema version 2. Use `severity` and `coverage` for each file (`schweregrad` and `abdeckung` in German). The legacy `status` can be OK for informational findings. Inspect Ollama layers and host checks separately. The summary includes sampled files and incomplete Ollama layers. Byte counts describe scanner reads and can include repeat reads. They do not measure physical disk traffic.
 
-All modes and exporters also work directly from the command line (CI, scripts, pipes):
+## What gets checked
 
-```bash
-gguf-check --only                              # Fast: AI runner folders only
-gguf-check --standard                          # Standard: AI folders + Downloads + drives + host checks
-gguf-check --deep                              # Deep: full device scan + magic sniffing + SHA-256
-gguf-check /path/to/models                     # Scan a specific folder or file
-gguf-check --hf owner/repo                     # Inspect a Hugging Face repo without downloading weights
-gguf-check --self-test                         # Run the 20-check isolated offline self-test
-gguf-check --json report.json --html report.html
-gguf-check -de --standard                      # Any CLI command in German
-```
+- **GGUF v2/v3** checks metadata, tensor dimensions and offsets, padding, gaps, appended data, chat templates, selected tokenizer inconsistencies and unusual data in weight blocks whose scale is zero. The size table covers 37 tensor types including PTQ1_0 (143). PQ2_0 (142) is a separate fork layout and is flagged as such.
+- **Safetensors** checks header bounds, data types, offsets and trailing data. **ONNX** inspects external file references in supported graph structures. **Keras and HDF5** checks look for risky configuration or code markers. HDF5 inspection is heuristic.
+- **Pickle, PyTorch, Joblib and NumPy** use static inspection, including consecutive Pickle streams, selected archive entries and object arrays. Numeric NumPy arrays receive a header check. The scanner never reconstructs Python objects from Pickle data.
+- **Templates and runner files** include Hugging Face cache snapshots, model configs, additional templates, Ollama manifests, template layers and Modelfiles. Checks look for suspicious expressions, hidden instructions and known campaign indicators.
+- **Host checks** look for known traces, startup entries, exposed Ollama bindings and selected MCP configurations. A match needs review. A runner setting alone does not prove infection.
 
-### Exit Codes
+## Limits and privacy
 
-- `0` - Clean (`OK` or `INFO` only)
-- `1` - Findings detected (`SUSPICIOUS` or `CRITICAL`)
-- `2` - Usage or runtime error
-- `130` - Interrupted by user (`Ctrl+C`)
+The scanner opens inputs read-only. It never loads a model, evaluates a template or runs files from an archive. Exports write reports to the selected destinations. Use fresh filenames. Earlier reports may be replaced. The self-tests create temporary files. Reports may contain hostnames, file paths and evidence excerpts. Review them before sharing.
 
-## What It Checks
+Local scans make no direct network requests. Installing or running through npm may contact the registry. Operating systems can fetch files on mounted or synced storage. The scanner tries to skip known cloud placeholders and network mounts, but detection varies by platform. Choose local paths for an offline check.
 
-- **GGUF (v2/v3, all 36 active GGML tensor types):** Header padding, inter-tensor gaps, trailing overlays behind the last tensor (PE/ELF/Mach-O/archive carving and Malspark `ollie` signatures), all chat templates (Jinja2 SSTI, command injection, de-obfuscation, Unicode tag smuggling), zero-scale weight anomalies, BPE `UNUSED` token contradictions, and SHA-256 IOC matching.
-- **Other AI Formats:** Safetensors (header bounds, offsets, trailing data), PyTorch/Pickle/Joblib/NumPy (static opcode inspection via `pickletools.genops`, never `pickle.load`), ONNX (external data path traversal), Keras (`.keras` Lambda layers), HDF5, Hugging Face/MLX configs (`auto_map`, `chat_template.jinja`, `additional_chat_templates`), and Ollama manifests/templates/Modelfiles.
-- **Host & Runner Checks (`standard` and `deep`):** Malspark Windows traces (`%APPDATA%\ollie`, `%TEMP%\d.exe`, `%SystemRoot%\Temp\payload.ps1`, Registry `Run`/`RunOnce`), macOS `LaunchAgents`/`LaunchDaemons`, Linux `systemd`/autostart, `~/.config/ollie`, exposed `OLLAMA_HOST` bindings, and MCP config audits.
+Only `--hf` or the explicit Hugging Face action in the interface requests remote data. Remote checks use repository listings and selected content or byte ranges. They provide less coverage than local scans.
 
-## Prompt for your own AI agent
+Fast and standard scans normally budget 32 MiB and 64 MiB respectively per candidate reader. Deep mode still has format limits, including a default 256 MiB budget for zero-scale analysis. Deadlines are cooperative. Large, encrypted, damaged or unsupported inputs can remain unclear. Strata and 7z headers are recognized without parsing their contents. Sampling, static patterns and known hashes cannot exclude hidden behavior or subtle changes to model weights.
 
-[PROMPT_KI_AGENT_DE.md](PROMPT_KI_AGENT_DE.md) (German): a checked prompt for Claude Code, Codex or OpenCode. The agent reads the script first, asks which scan mode you want, runs exactly one read-only scan and explains every finding.
-
-## Requirements
-
-- **Node.js** 16+ (for `npx` / `npm`)
-- **Python** 3.8+ on your `PATH` (or `py -3` on Windows). Zero `pip` dependencies required.
-
-## Limitations & Privacy
-
-No security scanner provides a 100% guarantee. `gguf-check` detects known attacks, structural anomalies, dangerous deserialization opcodes, and suspicious template patterns, but cannot rule out novel stealth techniques or subtle weight-level backdoors. Exported JSON/HTML reports contain your hostname and local file paths; review them before sharing publicly.
-
-## License
-
-MIT, see [LICENSE](LICENSE). No third-party dependencies: the scanner uses only the Python standard library, the launcher only Node.js built-ins. Free to use, copy, modify and share.
+[Changes in 2.2.0](CHANGELOG.md) · [German guided scan prompt](PROMPT_KI_AGENT_DE.md) · [MIT license](LICENSE)

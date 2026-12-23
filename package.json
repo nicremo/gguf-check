@@ -1,6 +1,6 @@
 {
   "name": "gguf-check",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Experimental script to scan local LLM files (GGUF, Safetensors, Pickle, ONNX, Keras, Ollama, Hugging Face) for hidden malware. Read-only, offline, interactive TUI.",
   "license": "MIT",
   "author": "Fabian (ichbinfabian)",
@@ -27,6 +27,8 @@
     "bin/",
     "python/",
     "README.md",
+    "CHANGELOG.md",
+    "PROMPT_KI_AGENT_DE.md",
     "LICENSE"
   ],
   "engines": {
