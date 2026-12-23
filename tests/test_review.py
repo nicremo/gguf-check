@@ -374,12 +374,6 @@ class Review(OfflineCase):
             summary = gc.scan_zero_scale_blocks(reader, header, deep=True)
         self.assertTrue(summary.mode.startswith("unvollständig"))
 
-    def test_coverage_collision(self) -> None:
-        # A member name may equal a translated coverage key.
-        row = self.scan("w.zip", bundle(**{"zip_entries.pkl": b"N.", "x.keras": b"?"}))
-        self.assertEqual(row["status"], "UNKLAR")
-        self.assertTrue(row["abdeckung"]["zip_mitglieder"].startswith("unvollständig"))
-
     def test_missing_keras_config_in_zip(self) -> None:
         payload = zipped("model.keras", zipped("notes.txt", b"fixture"))
         self.assertEqual(self.scan("w.zip", payload)["status"], "UNKLAR")
@@ -396,3 +390,31 @@ class Review(OfflineCase):
     def test_dynamic_names_do_not_spend_literal_budget(self) -> None:
         text = b"{% set label = 'title' %}\n" + b"{{ first ~ last }}\n" * 155
         self.assertEqual(self.scan("dynamic.jinja", text)["status"], "OK")
+
+    def test_ollama_normalization_limit(self) -> None:
+        text = "\n".join("{% set x" + str(i) + " = 'v' %}" for i in range(66)).encode()
+        digest = "f" * 64
+        self.write("blobs/sha256-" + digest, text)
+        layer = {"mediaType": "image.template", "digest": "sha256:" + digest}
+        self.write("manifests/local/demo/example/latest", json.dumps({"layers": [layer]}).encode())
+        templates = gc.scan_ollama_stores([("test", str(self.root))])[1]
+        self.assertTrue(templates[0]["unvollstaendig"])
+
+    def test_named_normalization_limit(self) -> None:
+        text = "\n".join("{% set word" + str(i) + " = 'text' %}" for i in range(70))
+        row = self.scan("x.gguf", gguf(metadata=[("tokenizer.chat_template", 8, string(text))]))
+        self.assertTrue(row["abdeckung"]["chat_vorlagen"].startswith("unvollständig"))
+
+    def test_unrecognized_members(self) -> None:
+        for name in ("model.joblib", "weights.safetensors", "graph.mlmodel"):
+            self.assertEqual(self.scan("x.zip", zipped(name, b"fixture"))["status"], "UNKLAR")
+
+    def test_duplicate_archive_entry(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive, self.assertWarns(UserWarning):
+            archive.writestr("run.pkl", b"?")
+            archive.writestr("run.pkl", b"N.")
+        row = self.scan("s.pt", buf.getvalue())
+        self.assertTrue(row["abdeckung"]["pickle:run.pkl"].startswith("unvollständig"))
+        self.assertTrue(row["abdeckung"]["zip_mitglieder"].startswith("unvollständig"))
+        self.assertEqual(row["status"], "UNKLAR")

@@ -2949,6 +2949,10 @@ def _finalize_artifact_result(
     for finding in findings:
         if finding.id == "COV-001":
             coverage[finding.region or "scan"] = "unvollständig (Budget)"
+            if finding.kategorie == "abdeckung":
+                for key in ("chat_vorlagen", "chat_vorlage", "remote_text", "modelfile"):
+                    if key in coverage:
+                        coverage[key] = "unvollständig (Budget)"
     partial = _partial(coverage)
     if partial:
         for key in list(coverage):
@@ -6707,7 +6711,7 @@ def scan_ollama_stores(
                                 "art": kind,
                                 "store_root": os.path.normcase(os.path.abspath(store)),
                                 "sha256": "" if clipped else t_sha[:16],
-                                "unvollstaendig": clipped or len(text) > MAX_TEMPLATE_CHARS,
+                                "unvollstaendig": clipped or any(f.id == "COV-001" for f in tf),
                                 "verdaechtig": t_strong,
                                 "hinweise": t_hints,
                                 "regeln": [f.to_dict() for f in tf],
