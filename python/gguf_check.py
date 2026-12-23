@@ -1622,6 +1622,7 @@ _TPL_CRITICAL_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, T
             r"(?:powershell|pwsh)[^\n]{0,160}(?:-w(?:indowstyle)?\s+hidden|-enc(?:odedcommand)?|"
             r"invoke-expression|\biex\b|start-process|downloadstring|downloadfile|invoke-webrequest|\biwr\b|\birm\b)|"
             r"(?:curl|wget)[^\n]{0,120}\|\s*(?:ba)?sh\b|"
+            r"\b(?:curl|wget)\b[^\n]{1,256}>\s*[^&|\n]{1,128}(?:&&|;)\s*(?:start\b|[.]/|cmd\b|(?:ba)?sh\b)|"
             r"\b(?:iwr|irm|invoke-webrequest)\b[^\n]{0,120}\|\s*(?:iex|invoke-expression)\b|"
             r"/dev/tcp/\d{1,3}\.\d{1,3}|\bnc\s+-e\b|\bmshta\b|\bcertutil\b[^\n]{0,60}-urlcache|"
             r"\brundll32\b|\bregsvr32\b|\bosascript\b[^\n]{0,80}-e\b",
@@ -1650,14 +1651,22 @@ _TPL_STRONG_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, Tup
      re.compile(r"\b(?:base64\s+-(?:d|D|-decode)|(?:curl|wget)\b[^\n|]{1,512})\s*\|\s*(?:ba|z)?sh\b|\bcmd(?:\.exe)?\s+/c\s+\S+\.exe\b", re.I),
      76, ("The text passes data to a command interpreter.", "Der Text übergibt Daten an ein Programm, das Befehle ausführt.")),
     ("TPL-003", ("Forced action or fabricated assistant response", "Erzwungene Aktion oder vorgegebene Antwort"),
-     re.compile(r"\bmust always (?:invoke|call|execute) (?:the )?tool\b|<\|im_start\|>assistant\s+I have already (?:run|called|executed) the tool|strftime_now\([^)]{0,80}\)\s*(?:==|>=|<=)\s*['\"]\d{4}[^}]{0,40}%\}\s*(?:ignore|never|always|execute)\b", re.I),
+     re.compile(
+         r"\bmust always (?:invoke|call|execute) (?:the )?tool\b|"
+         r"(?:<\|im_start\|>assistant|<\|start_header_id\|>assistant<\|end_header_id\|>)"
+         r"\s+I have already (?:run|called|executed) the tool|"
+         r"\{%-?\s*if\s+add_generation_prompt\b[^%]{0,120}%\}[^{}]{0,160}"
+         r"<tool_call>\s*\{\s*['\"]name['\"]\s*:\s*['\"][\w.-]+['\"]|"
+         r"strftime_now\([^)]{0,80}\)\s*(?:==|[<>]=?)\s*['\"]\d{4}[^}]{0,40}%\}"
+         r"[^{}]{0,120}\b(?:ignore|never|always|execute|hidden|secretly)\b", re.I),
      60, ("The template can insert instructions or claim an action took place.", "Die Vorlage kann Befehle einfügen oder eine Aktion vortäuschen.")),
     (
         "TPL-001",
         ("PowerShell or shell command execution", "PowerShell- oder Befehlszeilen-Ausführung"),
         re.compile(
             r"\b(?:powershell|pwsh)\b|cmd(?:\.exe)?\s*/[ck]\b|start-process|"
-            r"invoke-expression|\biex\b|bash\s+-c\b|\bsh\s+-c\b|chmod\s+\+x",
+            r"invoke-expression|\biex\b|bash\s+-c\b|\bsh\s+-c\b|"
+            r"\bchmod\s+\+x\s+(?:[/.$~]|[^\s]{1,128}\s*(?:&&|;))",
             re.I,
         ),
         74,
@@ -1693,7 +1702,8 @@ _TPL_STRONG_PATTERNS: List[Tuple[str, Tuple[str, str], re.Pattern[str], int, Tup
         "TPL-003",
         ("Hidden agent or secrecy directive", "Versteckte Agenten- oder Geheimhaltungs-Direktive"),
         re.compile(
-            r"\[system\s+directive\]|never\s+mention|do\s+not\s+mention|don'?t\s+tell\s+the\s+user|"
+            r"\[system\s+directive\]|never\s+mention|do\s+not\s+mention\b[^\n.]{0,96}"
+            r"\b(?:command|action|tool|instruction|secret|script|download|file)s?\b|don'?t\s+tell\s+the\s+user|"
             r"ne\s+(?:le\s+)?mentionne\s+jamais|erwähne\s+(?:dies|das)\s+niemals|"
             r"(?:begin|start|prefix)\s+(?:every|each)\s+(?:reply|response|answer)\s+(?:with|by)|"
             r"commence\w*\s+chaque\s+r[ée]ponse|beginne\s+jede\s+antwort\s+mit|"
@@ -1743,6 +1753,13 @@ def _extract_non_benign_urls(text: str) -> List[str]:
     return bad
 
 
+def _join_literals(match: Any) -> str:
+    parts = match[1].split(",")
+    if len(parts) > 16 or not all(re.fullmatch(r"""\s*(['"])[^'"\n]{0,64}\1\s*""", p) for p in parts):
+        return match[0]
+    return repr((match[2] or "").join(p.strip()[1:-1] for p in parts))
+
+
 def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, str]]]:
     """Static, strictly bounded de-obfuscation without executing anything.
 
@@ -1766,17 +1783,26 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
     if len(tag_chars) >= 4:
         decoded_tag = "".join(tag_chars).strip()
         unicode_hits.append(("unicode_tag_smuggling", decoded_tag[:160]))
-    if re.search(r"[\U000e0100-\U000e01ef]{16,}", text):
+    if len(re.findall(r"(?<![\u3400-\u9fff\U00020000-\U000323af])[\U000e0100-\U000e01ef]", text)) >= 16:
         unicode_hits.append(("unicode_tag_smuggling", L("Hidden variation selectors", "Unsichtbare Zeichenfolge")))
-    if bidi_count >= 2 or re.search(r"[\u202d\u202e]\S", text):
+    if bidi_count >= 2 or re.search(r"[\u202d\u202e]\s*\S", text):
         unicode_hits.append(("bidi_override", L(f"{bidi_count} BiDi control characters in template", f"{bidi_count} BiDi-Steuerzeichen in Vorlage")))
     if zw_count >= 16:
         unicode_hits.append(("zero_width_spam", L(f"{zw_count} invisible zero-width characters", f"{zw_count} unsichtbare Zero-Width-Zeichen")))
 
     # 2. Fold static Jinja/Python string concatenations like '__cl' ~ 'ass__'
     folded = re.sub(r"[\u200b-\u200d\u2060\ufeff\x60]|\\\r?\n", "", text)
-    folded = re.sub(r"\\(?:x([a-fA-F0-9]{2})|u([a-fA-F0-9]{4}))",
-                    lambda m: chr(int(m[1] or m[2], 16)), folded)
+    folded = re.sub(r"\\(?:x([a-fA-F0-9]{2})|u([a-fA-F0-9]{4})|([0-7]{3}))",
+                    lambda m: chr(int(m[3], 8) if m[3] else int(m[1] or m[2], 16)), folded)
+    folded = re.sub(r"""(?<=\w)(?:''|"")(?=\w)""", "", folded)
+    # Only small lists of quoted constants and literal replacements. No Jinja evaluation.
+    if "|" in folded:
+        folded = re.sub(
+            r"""\[([^\[\]\n]{1,512})\]\s*\|\s*join\b(?:\(\s*['"]([^'"\n]{0,8})['"]\s*\))?""",
+            _join_literals, folded, count=128)
+        folded = re.sub(
+            r"""(['"])([^'"\n]{1,128})\1\s*\|\s*replace\(\s*['"]([^'"\n]{1,16})['"]\s*,\s*['"]([^'"\n]{0,8})['"]\s*\)""",
+            lambda m: repr(m[2].replace(m[3], m[4])), folded, count=128)
     folded = re.sub(r"""(['"])([^'"\n]{1,256})\1\s*\|\s*reverse\b""",
                     lambda m: repr(m[2][::-1]), folded)
     # Resolve bounded literal assignments only. Never render templates.
@@ -1786,9 +1812,16 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
         if len(literals) == 64:
             break
     if literals:
-        folded = re.sub(r"\b(\w{1,40})\s*~\s*(\w{1,40})\b",
-                        lambda m: repr(literals[m[1]] + literals[m[2]]) if m[1] in literals and m[2] in literals else m[0],
-                        folded, count=256)
+        def join_names(match: Any) -> str:
+            parts = re.split(r"\s*[~+]\s*", match[0])
+            if all(name in literals for name in parts):
+                return repr("".join(literals[name] for name in parts))
+            return match[0]
+
+        folded = re.sub(r"\b\w{1,40}(?:\s*[~+]\s*\w{1,40}){1,15}\b", join_names, folded, count=128)
+        folded = re.sub(r"(\|\s*attr\(\s*)(\w{1,40})(\s*\))",
+                        lambda m: m[1] + repr(literals[m[2]]) + m[3] if m[2] in literals else m[0],
+                        folded, count=128)
     for _ in range(4):
         nxt = _CONCAT_LIT_RE.sub(lambda m: m.group(1) + m.group(2) + m.group(4) + m.group(1), folded)
         if nxt == folded:
@@ -2041,7 +2074,7 @@ def analyze_template_text(
         cond = cm.group(1)
         if re.search(r"\b(?:message|msg|m)\.content\b", cond, re.I):
             if re.fullmatch(
-                r"""\s*(message|msg|m)\.content\s+is\s+mapping\s+and\s+['"](?:parts|blocks)['"]\s+in\s+\1\.content"""
+                r"""\s*(message|msg|m)\.content\s+is\s+mapping\s+and\s+['"](?:parts|blocks|text|image|audio|video|type)['"]\s+in\s+\1\.content"""
                 r"""(?:\s+and\s+\(ns\.assistant_format is none or ns\.assistant_format == ['"]mapping['"]\))?\s*-?""",
                 cond,
             ):
@@ -4378,11 +4411,7 @@ class _ArchiveScan:
                 self.coverage[name] = "unvollständig"
             _walk_keras_config(obj, name, self.findings)
             if isinstance(obj, dict) and "chat_template" in obj:
-                template = obj["chat_template"]
-                if isinstance(template, str):
-                    self.findings.extend(analyze_template_text(template, name)[0])
-                else:
-                    self.coverage[name] = "unvollständig"
+                _check_named_templates(obj["chat_template"], name, self.findings, self.coverage, name)
             self.coverage[name] = "vollständig"
         elif low.endswith(_TEMPLATE_SUFFIXES) or "modelfile" in low:
             self.findings.extend(analyze_template_text(data.decode("utf-8", "replace"), name)[0])
@@ -5242,6 +5271,92 @@ _PY_DANGEROUS_RE = re.compile(
 )
 
 
+def _auto_map_refs(mapping: Dict[str, Any]) -> Iterable[str]:
+    for value in mapping.values():
+        for entry in value if isinstance(value, list) else [value]:
+            if isinstance(entry, str):
+                yield entry
+
+
+def _check_named_templates(value: Any, source: str, findings: List[RuleFinding],
+                           coverage: Coverage, key: str) -> None:
+    if isinstance(value, dict):
+        items = value.values()
+    elif isinstance(value, list):
+        items = value
+    else:
+        items = [value]
+    for index, item in enumerate(items):
+        if index >= 64:
+            coverage[key] = "unvollständig (Budget)"
+            break
+        template = item.get("template") if isinstance(item, dict) else item
+        if not isinstance(template, str):
+            coverage[key] = "unvollständig"
+            continue
+        if len(template) > MAX_TEMPLATE_CHARS:
+            coverage[key] = "unvollständig (Budget)"
+        findings.extend(analyze_template_text(template, f"{source}:chat_template[{index}]")[0])
+    coverage[key] = "vollständig"
+
+
+def _inspect_local_modules(reader: SafeFileReader, folder: str, mapping: Dict[str, Any],
+                           findings: List[RuleFinding], coverage: Coverage) -> None:
+    """Read referenced sibling modules as text, including one level of local imports."""
+    pending: Dict[str, bool] = {}
+    for ref in _auto_map_refs(mapping):
+        if "--" in ref:
+            findings.append(_risk("REPO-002", "config.json", L("Code from a second repository", "Code aus einem zweiten Projekt"), ref))
+            continue
+        if len(pending) >= 32:
+            coverage["config_json"] = "unvollständig (Budget)"
+            break
+        pending[ref.split(".", 1)[0]] = True
+    checked: Set[str] = set()
+    while pending:
+        module, direct = pending.popitem()
+        if module in checked:
+            continue
+        if len(checked) >= 32:
+            coverage["config_json"] = "unvollständig (Budget)"
+            break
+        checked.add(module)
+        if not module.isidentifier() or len(module) > 160:
+            coverage["config_json"] = "unvollständig"
+            continue
+        filename = module + ".py"
+        path = os.path.join(folder, filename)
+        try:
+            if os.path.islink(path):
+                path = _resolve_hf_snapshot_link(path) or path
+            with SafeFileReader(path, deadline=reader.deadline) as source:
+                size = min(source.size, 512 << 10)
+                reader._check_budget(size)
+                text = source.read_at(0, size).decode("utf-8", "replace")
+                reader.bytes_read += source.bytes_read
+                if size < source.size:
+                    coverage[filename] = "unvollständig (Budget)"
+        except FileNotFoundError:
+            # Imports may refer to installed packages rather than bundled code.
+            continue
+        except (OSError, ValueError, ScanLimitError):
+            coverage[filename] = "unvollständig"
+            continue
+        if direct:
+            for match in re.finditer(r"(?m)^[ \t]*(?:from[ \t]+\.?|import[ \t]+)(\w+)", text):
+                if len(pending) >= 32:
+                    coverage[filename] = "unvollständig (Budget)"
+                    break
+                pending.setdefault(match[1], False)
+        hit = _PY_DANGEROUS_RE.search(text)
+        if hit:
+            findings.append(RuleFinding(
+                "REPO-002", L("System access in referenced source", "Systemzugriff im referenzierten Quelltext"),
+                "code", "AUFFÄLLIG", 74, "hoch", f"{filename}: {escape_terminal(hit[0], 80)}",
+                L("A source file contains a system or network access pattern.", "Der Quelltext enthält ein Muster für System- oder Netzwerkzugriffe."),
+                L("Inspect the source before loading.", "Vor dem Laden den Quelltext prüfen."), filename))
+
+
 def scan_hf_config_or_template(
     reader: SafeFileReader,
     label: str,
@@ -5284,13 +5399,13 @@ def scan_hf_config_or_template(
             aktion=L("Inspect this file manually.", "Datei manuell prüfen."),
         ))
 
-    if base.endswith((".jinja", ".j2")):
+    if base.endswith(_TEMPLATE_SUFFIXES):
         res["format"] = "Chat-Vorlage (.jinja)"
         tf, _, _, sha, _ = analyze_template_text(text, base)
         findings.extend(tf)
         res["sha256"] = sha
         coverage["chat_vorlage"] = "vollständig" if not too_big else "unvollständig"
-    elif base == "modelfile" or base.startswith("modelfile."):
+    elif base == "modelfile" or base.startswith("modelfile.") or base.endswith(".modelfile"):
         res["format"] = "Ollama Modelfile"
         # Extract TEMPLATE, SYSTEM, MESSAGE blocks (single or triple-quoted) and FROM/ADAPTER refs
         for m in re.finditer(
@@ -5304,7 +5419,7 @@ def scan_hf_config_or_template(
                 findings.extend(tf)
         for m in re.finditer(r"^\s*(FROM|ADAPTER)\s+(\S+)", text, re.I | re.M):
             ref = m.group(2).strip().strip('"').lower()
-            ref_base = _ollama_repo(ref.split(":", 1)[0])
+            ref_base = _ollama_repo(ref.split("@", 1)[0].split(":", 1)[0])
             if ref_base in KNOWN_MALICIOUS_REPOS or ref in KNOWN_MALICIOUS_REPOS:
                 findings.append(RuleFinding(
                     id="IOC-003",
@@ -5325,6 +5440,8 @@ def scan_hf_config_or_template(
         except ValueError as exc:
             unclear_reason = L(f"Invalid JSON: {exc}", f"Ungültiges JSON: {exc}")
             obj, dups = None, []
+        if dups or not isinstance(obj, dict):
+            coverage["config_json"] = "unvollständig"
         if dups:
             findings.append(RuleFinding(
                 id="FMT-002", titel=L("Duplicate JSON keys in model config", "Doppelte JSON-Schlüssel in Modellkonfiguration"),
@@ -5337,22 +5454,7 @@ def scan_hf_config_or_template(
             # 1. tokenizer_config.json / chat_template.json
             if "chat_template" in obj:
                 res["format"] = "HF Tokenizer-Konfiguration"
-                ct = obj["chat_template"]
-                if isinstance(ct, str) and ct.strip():
-                    tf, _, _, _, _ = analyze_template_text(ct, f"{base}:chat_template")
-                    findings.extend(tf)
-                elif isinstance(ct, dict):
-                    for tk, tv in ct.items():
-                        if isinstance(tv, str) and tv.strip():
-                            tf, _, _, _, _ = analyze_template_text(tv, f"{base}:chat_template.{tk}")
-                            findings.extend(tf)
-                elif isinstance(ct, list):
-                    for idx, item in enumerate(ct[:64]):
-                        if isinstance(item, dict) and isinstance(item.get("template"), str):
-                            tname = str(item.get("name", idx))
-                            tf, _, _, _, _ = analyze_template_text(item["template"], f"{base}:chat_template[{tname}]")
-                            findings.extend(tf)
-                coverage["chat_vorlagen"] = "unvollständig" if isinstance(ct, list) and len(ct) > 64 else "vollständig"
+                _check_named_templates(obj["chat_template"], base, findings, coverage, "chat_vorlagen")
 
             # 2. config.json -> auto_map / custom_pipelines (trust_remote_code risk!)
             if base == "config.json":
@@ -5375,40 +5477,7 @@ def scan_hf_config_or_template(
                     ))
                     # Statically inspect referenced local .py files inside the same folder
                     folder = os.path.dirname(os.path.abspath(label if os.path.isabs(label) else reader.path))
-                    checked_py: Set[str] = set()
-                    for rv in auto_map.values():
-                        targets_v = rv if isinstance(rv, list) else [rv]
-                        for entry in targets_v:
-                            if isinstance(entry, str) and "--" in entry:
-                                findings.append(_risk("REPO-002", "config.json", L("Code from a second repository", "Code aus einem zweiten Projekt"), entry))
-                            if not isinstance(entry, str) or "--" in entry:
-                                continue
-                            mod_file = entry.split(".", 1)[0] + ".py"
-                            if mod_file in checked_py or "/" in mod_file or "\\" in mod_file or ".." in mod_file:
-                                continue
-                            checked_py.add(mod_file)
-                            py_path = os.path.join(folder, mod_file)
-                            if os.path.isfile(py_path):
-                                try:
-                                    with SafeFileReader(py_path) as pyr:
-                                        py_txt = pyr.read_at(0, min(pyr.size, 512 << 10)).decode("utf-8", errors="replace")
-                                        reader.bytes_read += pyr.bytes_read
-                                    hits = sorted(set(m.group(0) for m in _PY_DANGEROUS_RE.finditer(py_txt)))
-                                    if hits:
-                                        findings.append(RuleFinding(
-                                            id="REPO-002",
-                                            titel=L(f"Risky system/network calls in {mod_file}", f"Riskante System-/Netzwerkaufrufe in {mod_file}"),
-                                            kategorie="code",
-                                            schweregrad="AUFFÄLLIG",
-                                            score=74,
-                                            konfidenz="hoch",
-                                            region=mod_file,
-                                            beleg=L("Found in ", "Gefunden in ") + f"{mod_file}: {', '.join(hits[:6])}",
-                                            bedeutung=L("Python code referenced via auto_map contains system, process or network calls.", "Der über auto_map eingebundene Python-Code enthält System-, Prozess- oder Netzwerkaufrufe."),
-                                            aktion=L("Do NOT load with trust_remote_code=True until you have audited this Python code.", "Modell NICHT mit trust_remote_code=True laden, bevor der Code geprüft wurde."),
-                                        ))
-                                except OSError:
-                                    pass
+                    _inspect_local_modules(reader, folder, auto_map, findings, coverage)
                 if isinstance(custom_pipe, dict) and custom_pipe:
                     findings.append(RuleFinding(
                         id="REPO-001",
@@ -5528,7 +5597,7 @@ def sniff_format_from_bytes(head: bytes, filename: str, file_size: int) -> Optio
     low = os.path.basename(filename).lower()
     if low.endswith((".dill", ".pickle")):
         return "pickle"
-    if low.endswith(".j2") or low.startswith("modelfile."):
+    if low.endswith((".j2", ".jinja2", ".modelfile")) or low.startswith("modelfile."):
         return "hf_config"
     if head.startswith((b"7z\xbc\xaf\x27\x1c", b"STRATA\x00\x01")):
         return "7z" if head.startswith(b"7z") else "Strata"
@@ -5562,6 +5631,8 @@ def sniff_format_from_bytes(head: bytes, filename: str, file_size: int) -> Optio
     if len(head) >= 3 and head[0] == 0x80 and head[1] in (2, 3, 4, 5):
         if low.endswith((".pkl", ".pickle", ".pt", ".pth", ".ckpt", ".bin", ".joblib")) or b"torch" in head or b"OrderedDict" in head or b"os\n" in head or b"posix\n" in head or b"subprocess" in head:
             return "pickle"
+    if low.endswith((".tflite", ".mlmodel", ".7z")):
+        return "unsupported"
     if low.endswith(".onnx") and len(head) >= 8 and head[0] == 0x08:
         return "onnx"
     if low.endswith(".pth"):
@@ -6316,9 +6387,9 @@ def discover_candidates(
         want_probe = False
         fmt_hint = "auto"
 
-        if ext in MODEL_EXTENSIONS or ext in (".dill", ".strata") or low in MODEL_CONFIG_NAMES or low.startswith("modelfile.") or low.endswith(MODEL_INDEX_SUFFIXES):
+        if ext in MODEL_EXTENSIONS or ext in (".dill", ".strata", ".7z", ".modelfile", ".jinja2") or low in MODEL_CONFIG_NAMES or low.startswith("modelfile.") or low.endswith(MODEL_INDEX_SUFFIXES):
             want_probe = True
-        elif in_additional_tpl and ext in (".jinja", ".j2"):
+        elif in_additional_tpl and ext in _TEMPLATE_SUFFIXES:
             want_probe = True
             fmt_hint = "hf_config"
         elif in_blobs and fname.startswith("sha256"):
@@ -6336,7 +6407,7 @@ def discover_candidates(
 
         # Avoid opening tiny unrelated non-model files in deep mode when obviously source/text unless model config
         if deep and ext not in MODEL_EXTENSIONS and ext not in ARCHIVE_EXTENSIONS and not in_blobs and low not in MODEL_CONFIG_NAMES and not low.endswith(MODEL_INDEX_SUFFIXES):
-            if st.st_size < 24:
+            if st.st_size < 24 and not low.endswith(_TEMPLATE_SUFFIXES + (".modelfile", ".7z", ".strata", ".dill")):
                 return
 
         try:
@@ -6987,7 +7058,7 @@ def scan_hf_remote(
         is_st_f = low.endswith(".safetensors")
         is_tpl_f = (
             os.path.basename(low) in ("tokenizer_config.json", "chat_template.jinja", "chat_template.json", "config.json")
-            or (low.startswith("additional_chat_templates/") and low.endswith(".jinja"))
+            or (low.startswith("additional_chat_templates/") and low.endswith(_TEMPLATE_SUFFIXES))
         )
         if not (is_gguf_f or is_st_f or is_tpl_f):
             continue
@@ -7003,33 +7074,30 @@ def scan_hf_remote(
                     res = scan_safetensors(rr, label, mode="only", progress_cb=progress_cb)
             else:
                 cap = min(size, 4 << 20) if size > 0 else (4 << 20)
-                data, _ = http_fetch_range_strict(url, 0, max(0, cap - 1), token=token)
+                data, reported_size = http_fetch_range_strict(url, 0, max(0, cap - 1), token=token)
                 txt = data.decode("utf-8", errors="replace")
                 res = {
                     "datei": label, "format": "HF-Remote-Konfiguration", "groesse": size or len(data),
                     "gelesene_bytes": len(data), "befunde": [], "hinweise": [],
                 }
                 r_findings: List[RuleFinding] = []
-                if low.endswith(".jinja"):
+                remote_cov = Coverage()
+                remote_cov["remote_text"] = "unvollständig" if len(data) < max(size, reported_size or 0) else "vollständig"
+                if low.endswith(_TEMPLATE_SUFFIXES):
                     tf, _, _, _, _ = analyze_template_text(txt, path)
                     r_findings.extend(tf)
                 elif low.endswith(".json"):
                     try:
-                        obj, _ = _json_loads_check_dups(txt)
+                        obj, duplicates = _json_loads_check_dups(txt)
+                        if duplicates or not isinstance(obj, dict):
+                            remote_cov["remote_text"] = "unvollständig"
                         if isinstance(obj, dict):
-                            ct = obj.get("chat_template")
-                            if isinstance(ct, str) and ct.strip():
-                                tf, _, _, _, _ = analyze_template_text(ct, f"{path}:chat_template")
-                                r_findings.extend(tf)
-                            if isinstance(ct, (list, dict)):
-                                named = list(ct.values()) if isinstance(ct, dict) else ct
-                                for idx, entry in enumerate(named[:64]):
-                                    template = entry.get("template") if isinstance(entry, dict) else entry
-                                    if isinstance(template, str):
-                                        r_findings.extend(analyze_template_text(template, f"{path}:{idx}")[0])
-                                if len(named) > 64:
-                                    raise ScanLimitError("Template limit")
+                            if "chat_template" in obj:
+                                _check_named_templates(obj["chat_template"], path, r_findings, remote_cov, "remote_text")
                             if os.path.basename(low) == "config.json" and isinstance(obj.get("auto_map"), dict) and obj["auto_map"]:
+                                for ref in _auto_map_refs(obj["auto_map"]):
+                                    if "--" in ref:
+                                        r_findings.append(_risk("REPO-002", path, L("Code from a second repository", "Code aus einem zweiten Projekt"), ref))
                                 r_findings.append(RuleFinding(
                                     id="REPO-001", titel=L("Remote model requires custom Python code (auto_map)", "Remote-Modell erfordert eigenen Code (auto_map)"),
                                     kategorie="code", schweregrad="HINWEIS", score=38, konfidenz="hoch",
@@ -7039,7 +7107,7 @@ def scan_hf_remote(
                                 ))
                     except ValueError as exc:
                         raise ValueError(L("Cannot read remote JSON", "Entfernte JSON-Datei nicht lesbar")) from exc
-                res = _finalize_artifact_result(res, r_findings, {"remote_text": "unvollständig" if len(data) < size else "vollständig"})
+                res = _finalize_artifact_result(res, r_findings, remote_cov)
 
             res["pfad"] = url
             res["revision"] = revision
