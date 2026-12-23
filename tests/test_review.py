@@ -158,6 +158,35 @@ class Review(OfflineCase):
             data = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(raw)) + raw + b"cos\nfixture\n."
             self.assertEqual(self.scan("x.npy", data)["status"], expected)
 
+    def test_repeated_headers_keep_independent_bodies(self) -> None:
+        raw = b"{'descr':'|O', 'shape':(1,), 'fortran_order':False}"
+        header = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(raw)) + raw
+        data = bundle(**{"a.npy": header + b"N.", "b.npy": header + b"cos\nfixture\n."})
+        with patch.object(gc.ast, "literal_eval", wraps=gc.ast.literal_eval) as parse:
+            self.assertIn("PKL-001", self.rules("w.npz", data))
+            self.assertEqual(parse.call_count, 1)
+
+    def test_offline_startup_skips_proxy_and_tls_setup(self) -> None:
+        import runpy
+        with patch("urllib.request.build_opener") as build:
+            runpy.run_path(gc.__file__)
+            build.assert_not_called()
+
+    def test_deferred_opener_keeps_redirect_policy(self) -> None:
+        import urllib.request
+        client = gc._RemoteClient()
+        req = urllib.request.Request("https://huggingface.co/test",
+                                     headers={"Range": "bytes=0-8", "Authorization": "fixture"})
+        with patch("urllib.request.build_opener") as build:
+            client.open(req, timeout=1)
+            client.open(req, timeout=1)
+            build.assert_called_once()
+            redirect = build.call_args[0][0]
+            other = redirect.redirect_request(req, None, 302, "", {}, "https://example.org/test")
+            self.assertIsNone(other.get_header("Authorization"))
+            self.assertEqual(other.get_header("Range"), "bytes=0-8")
+            self.assertEqual(build.return_value.open.call_count, 2)
+
     def test_incomplete_views(self) -> None:
         from tests.test_cli import CommandTests
         empty = self.root / "empty"

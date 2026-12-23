@@ -53,9 +53,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
 import zipfile
 import zlib
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -1051,25 +1049,42 @@ class SafeFileReader:
         self.close()
 
 
-class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Preserve Range header on redirects and strip HF auth tokens off-host."""
+def _build_http_opener() -> Any:
+    import urllib.request
 
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is None:
-            return None
-        parsed = urllib.parse.urlparse(newurl)
-        host = (parsed.hostname or "").lower()
-        if not (host == "huggingface.co" or host.endswith(".huggingface.co") or host == "hf.co"):
-            new_req.remove_header("Authorization")
-            new_req.remove_header("authorization")
-        rng = req.get_header("Range")
-        if rng:
-            new_req.add_header("Range", rng)
-        return new_req
+    class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+        """Preserve Range header on redirects and strip HF auth tokens off-host."""
+
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if new_req is None:
+                return None
+            parsed = urllib.parse.urlparse(newurl)
+            host = (parsed.hostname or "").lower()
+            if not (host == "huggingface.co" or host.endswith(".huggingface.co") or host == "hf.co"):
+                new_req.remove_header("Authorization")
+                new_req.remove_header("authorization")
+            rng = req.get_header("Range")
+            if rng:
+                new_req.add_header("Range", rng)
+            return new_req
+
+    return urllib.request.build_opener(_SafeAuthRedirectHandler())
 
 
-_HTTP_OPENER = urllib.request.build_opener(_SafeAuthRedirectHandler())
+class _RemoteClient:
+    """Avoid proxy discovery and TLS initialization during local scans."""
+
+    def __init__(self) -> None:
+        self.opener: Any = None
+
+    def open(self, request: Any, timeout: int) -> Any:
+        if self.opener is None:
+            self.opener = _build_http_opener()
+        return self.opener.open(request, timeout=timeout)
+
+
+_HTTP_OPENER = _RemoteClient()
 
 
 def resolve_hf_token(explicit: Optional[str] = None) -> Optional[str]:
@@ -1099,6 +1114,7 @@ def http_fetch_range_strict(
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    import urllib.request
     req = urllib.request.Request(url, headers=headers)
     with _HTTP_OPENER.open(req, timeout=timeout) as resp:
         status = getattr(resp, "status", 200)
@@ -1789,8 +1805,8 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
     tag_chars: List[str] = []
     bidi_count = 0
     zw_count = 0
-    for ch in text:
-        cp = ord(ch)
+    for mark in re.finditer(r"[\U000e0000-\U000e007f\u202a-\u202e\u2066-\u2069\u200b-\u200d\u2060\ufeff]", text):
+        cp = ord(mark[0])
         if 0xE0020 <= cp <= 0xE007E:
             tag_chars.append(chr(cp - 0xE0000))
         elif 0xE0000 <= cp <= 0xE007F:
@@ -2234,7 +2250,8 @@ def _skip_string_array(reader: SafeFileReader, count: int, endian: str) -> None:
         if len(block) < 8:
             raise EOFError(L("Incomplete string array", "Unvollständige Textliste"))
         offset = 0
-        while count and offset + 8 <= len(block):
+        last_start = len(block) - 8
+        while count and offset <= last_start:
             size = length_at(block, offset)[0]
             if size > MAX_GGUF_STRING_BYTES:
                 raise ValueError(L("Oversized GGUF string", "Zu langer GGUF-Text"))
@@ -4414,6 +4431,7 @@ class _ArchiveScan:
         self.findings = findings
         self.remaining = MAX_ARCHIVE_TOTAL_BYTES
         self.entries = MAX_ARCHIVE_MEMBERS
+        self.npy_headers: Dict[bytes, bool] = {}
 
     def _reserve(self, size: int, limit: int) -> None:
         # Charge before reading so a failing CRC or decoder cannot restore the budget.
@@ -4435,7 +4453,7 @@ class _ArchiveScan:
             pf, self.coverage["pickle:" + name], _ = analyze_pickle_bytes(data, name)
             self.findings.extend(pf)
         elif low.endswith(".npy"):
-            nf, self.coverage["npy:" + name], _ = _read_npy(io.BytesIO(data), len(data), name, len(data))
+            nf, self.coverage["npy:" + name], _ = _read_npy(io.BytesIO(data), len(data), name, len(data), self.npy_headers)
             self.findings.extend(nf)
         elif low.endswith((".h5", ".hdf5")):
             self.coverage[name] = "Stichprobe" if data.startswith(b"\x89HDF\r\n\x1a\n") else "fehlerhaft"
@@ -4500,7 +4518,7 @@ class _ArchiveScan:
                     cap = min(self.remaining, entry.file_size, limit)
                     self._reserve(cap, limit)
                     with zf.open(entry) as stream:
-                        nf, self.coverage["npy:" + name], used = _read_npy(stream, entry.file_size, name, cap)
+                        nf, self.coverage["npy:" + name], used = _read_npy(stream, entry.file_size, name, cap, self.npy_headers)
                     self.remaining += cap - used
                     self.findings.extend(nf)
                 else:
@@ -4654,7 +4672,8 @@ def scan_pickle_or_pytorch(
     return _finalize_artifact_result(res, findings, coverage, unclear_reason=unclear_reason)
 
 
-def _read_npy(stream: Any, size: int, region: str, budget: int) -> Tuple[List[RuleFinding], str, int]:
+def _read_npy(stream: Any, size: int, region: str, budget: int,
+              headers: Optional[Dict[bytes, bool]] = None) -> Tuple[List[RuleFinding], str, int]:
     """Read the header only for numeric arrays. Inspect object data statically."""
     cap = min(size, budget, MAX_ARCHIVE_MEMBER_BYTES)
     if cap <= 0:
@@ -4674,10 +4693,15 @@ def _read_npy(stream: Any, size: int, region: str, budget: int) -> Tuple[List[Ru
         header = data[offset:].rstrip()
         if len(header) > 65536 or header.count(b",") > 8192:
             raise ValueError("NPY header budget")
-        fields = ast.literal_eval(header.decode("utf-8" if prefix[6] == 3 else "latin1"))
-        if not isinstance(fields, dict) or "descr" not in fields:
-            raise ValueError("NPY header")
-        objects = _object_dtype(fields["descr"])
+        # NPZ often repeats identical headers. Cache only the dtype decision per archive.
+        objects = headers.get(data) if headers is not None and end <= 512 else None
+        if objects is None:
+            fields = ast.literal_eval(header.decode("utf-8" if prefix[6] == 3 else "latin1"))
+            if not isinstance(fields, dict) or "descr" not in fields:
+                raise ValueError("NPY header")
+            objects = _object_dtype(fields["descr"])
+            if headers is not None and end <= 512 and len(headers) < 128:
+                headers[data] = objects
     except (SyntaxError, ValueError, TypeError, RecursionError):
         return [], "unvollständig (NPY)", len(data)
     if objects:
@@ -7046,6 +7070,7 @@ def scan_hf_remote(
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> List[Dict[str, Any]]:
     """Scan a Hugging Face repository without downloading full model weights."""
+    import urllib.request
     repo, revision, only_file = parse_hf_spec(spec)
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     if token:
