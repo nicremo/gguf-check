@@ -327,3 +327,72 @@ class Review(OfflineCase):
     def test_template_collection_limit(self) -> None:
         value = {"chat_template": {str(i): "hello" for i in range(65)}}
         self.assertEqual(self.scan("tokenizer_config.json", json.dumps(value).encode())["status"], "UNKLAR")
+
+    def test_optional_metadata(self) -> None:
+        for value in (None, {}, {"name": "sample"}):
+            data = safetensors({"__metadata__": value, "w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}})
+            self.assertEqual(self.scan("model.safetensors", data)["schweregrad"], "OK")
+
+    def test_gemma_merge_inputs(self) -> None:
+        for terms in (["x", "xy"], ["x", "y", "xy"]):
+            data = gguf(metadata=[
+                ("tokenizer.ggml.model", 8, string("gemma4")),
+                ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, len(terms)) + b"".join(map(string, terms))),
+                ("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 1) + string("x y"))])
+            self.assertEqual(self.scan("g.gguf", data)["schweregrad"], "HINWEIS" if len(terms) == 2 else "OK")
+
+    def test_nested_limit(self) -> None:
+        for extension in ("zip", "pt", "keras"):
+            data = zipped("weights.pkl", b"N.")
+            with patch.object(gc, "MAX_ARCHIVE_DEPTH", 1):
+                row = self.scan("outer.zip", zipped("middle." + extension, zipped("nested.zip", data)))
+                self.assertEqual(row["status"], "UNKLAR")
+                self.assertTrue(row["abdeckung"]["zip_mitglieder"].startswith("unvollständig"))
+
+    def test_member_limits_on_child(self) -> None:
+        data = zipped("outer.zip", zipped("inner.pkl", b"N."))
+        with patch.object(gc, "MAX_ARCHIVE_MEMBERS", 1):
+            self.assertEqual(self.scan("x.zip", data)["status"], "UNKLAR")
+
+    def test_short_region(self) -> None:
+        from unittest.mock import Mock
+        reader = Mock()
+        reader.read_at.return_value = b""
+        report = gc.scan_binary_region(reader, 0, 100, "end", max_bytes=100)
+        self.assertTrue(report.sampled)
+
+    def test_normalization_budget(self) -> None:
+        lines = ["{% set word" + str(i) + " = 'text' %}" for i in range(65)]
+        self.assertEqual(self.scan("long.jinja", "\n".join(lines).encode())["status"], "UNKLAR")
+
+    def test_zero_scale_buffer(self) -> None:
+        blocks = 8400
+        data = gguf(tensors=[("w", 8, 32 * blocks, 0)], data=(bytes(2) + b"\x7f" * 32) * blocks)
+        path = self.write("zero.gguf", data)
+        with gc.SafeFileReader(str(path)) as reader:
+            header = gc.parse_gguf_header(reader)
+            summary = gc.scan_zero_scale_blocks(reader, header, deep=True)
+        self.assertTrue(summary.mode.startswith("unvollständig"))
+
+    def test_coverage_collision(self) -> None:
+        # A member name may equal a translated coverage key.
+        row = self.scan("w.zip", bundle(**{"zip_entries.pkl": b"N.", "x.keras": b"?"}))
+        self.assertEqual(row["status"], "UNKLAR")
+        self.assertTrue(row["abdeckung"]["zip_mitglieder"].startswith("unvollständig"))
+
+    def test_missing_keras_config_in_zip(self) -> None:
+        payload = zipped("model.keras", zipped("notes.txt", b"fixture"))
+        self.assertEqual(self.scan("w.zip", payload)["status"], "UNKLAR")
+
+    def test_missing_npz_arrays_in_tar(self) -> None:
+        payload = zipped("info.txt", b"note")
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as archive:
+            item = tarfile.TarInfo("x.npz")
+            item.size = len(payload)
+            archive.addfile(item, io.BytesIO(payload))
+        self.assertEqual(self.scan("x.tar", stream.getvalue())["status"], "UNKLAR")
+
+    def test_dynamic_names_do_not_spend_literal_budget(self) -> None:
+        text = b"{% set label = 'title' %}\n" + b"{{ first ~ last }}\n" * 155
+        self.assertEqual(self.scan("dynamic.jinja", text)["status"], "OK")

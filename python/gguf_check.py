@@ -1466,6 +1466,7 @@ def scan_binary_region(
             want = min(chunk_sz, end - pos)
             chunk = reader.read_at(pos, want)
             if not chunk:
+                summary.sampled = True
                 break
             summary.inspected_bytes += len(chunk)
             nz = len(chunk) - chunk.count(0)
@@ -1760,12 +1761,30 @@ def _join_literals(match: Any) -> str:
     return repr((match[2] or "").join(p.strip()[1:-1] for p in parts))
 
 
-def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, str]]]:
+def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, str]], bool]:
     """Static, strictly bounded de-obfuscation without executing anything.
 
-    Returns (normalized_text, decoded_b64_payloads, unicode_anomalies).
+    Returns normalized text, decoded samples, Unicode anomalies and a limit flag.
     """
     unicode_hits: List[Tuple[str, str]] = []
+    limited = False
+
+    def bounded_sub(pattern: str, replacement: Callable[[Any], str], source: str) -> str:
+        nonlocal limited
+        # Stop expanding after 128 substitutions and record any remaining work.
+        used = 0
+
+        def substitute(match: Any) -> str:
+            nonlocal used, limited
+            if used >= 128:
+                limited = True
+                return match[0]
+            result = replacement(match)
+            if result != match[0]:
+                used += 1
+            return result
+
+        return re.sub(pattern, substitute, source)
     # 1. Detect Unicode Tag Block smuggling (U+E0000..U+E007F)
     tag_chars: List[str] = []
     bidi_count = 0
@@ -1797,20 +1816,21 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
     folded = re.sub(r"""(?<=\w)(?:''|"")(?=\w)""", "", folded)
     # Only small lists of quoted constants and literal replacements. No Jinja evaluation.
     if "|" in folded:
-        folded = re.sub(
+        folded = bounded_sub(
             r"""\[([^\[\]\n]{1,512})\]\s*\|\s*join\b(?:\(\s*['"]([^'"\n]{0,8})['"]\s*\))?""",
-            _join_literals, folded, count=128)
-        folded = re.sub(
+            _join_literals, folded)
+        folded = bounded_sub(
             r"""(['"])([^'"\n]{1,128})\1\s*\|\s*replace\(\s*['"]([^'"\n]{1,16})['"]\s*,\s*['"]([^'"\n]{0,8})['"]\s*\)""",
-            lambda m: repr(m[2].replace(m[3], m[4])), folded, count=128)
+            lambda m: repr(m[2].replace(m[3], m[4])), folded)
     folded = re.sub(r"""(['"])([^'"\n]{1,256})\1\s*\|\s*reverse\b""",
                     lambda m: repr(m[2][::-1]), folded)
     # Resolve bounded literal assignments only. Never render templates.
     literals = {}
     for match in re.finditer(r"""{%[- ]*set\s+(\w{1,40})\s*=\s*(['"])([^'"\n]{1,128})\2\s*-?%}""", folded):
-        literals[match[1]] = match[3]
-        if len(literals) == 64:
+        if len(literals) == 64 and match[1] not in literals:
+            limited = True
             break
+        literals[match[1]] = match[3]
     if literals:
         def join_names(match: Any) -> str:
             parts = re.split(r"\s*[~+]\s*", match[0])
@@ -1818,10 +1838,9 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
                 return repr("".join(literals[name] for name in parts))
             return match[0]
 
-        folded = re.sub(r"\b\w{1,40}(?:\s*[~+]\s*\w{1,40}){1,15}\b", join_names, folded, count=128)
-        folded = re.sub(r"(\|\s*attr\(\s*)(\w{1,40})(\s*\))",
-                        lambda m: m[1] + repr(literals[m[2]]) + m[3] if m[2] in literals else m[0],
-                        folded, count=128)
+        folded = bounded_sub(r"\b\w{1,40}(?:\s*[~+]\s*\w{1,40}){1,15}\b", join_names, folded)
+        folded = bounded_sub(r"(\|\s*attr\(\s*)(\w{1,40})(\s*\))",
+                             lambda m: m[1] + repr(literals[m[2]]) + m[3] if m[2] in literals else m[0], folded)
     for _ in range(4):
         nxt = _CONCAT_LIT_RE.sub(lambda m: m.group(1) + m.group(2) + m.group(4) + m.group(1), folded)
         if nxt == folded:
@@ -1842,6 +1861,7 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
         for m in rx.finditer(decar):
             cand = m.group(1)
             if len(decoded_b64) >= 4:
+                limited = True
                 break
             try:
                 raw = base64.b64decode(cand, validate=True)
@@ -1856,7 +1876,7 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
                 txt = raw.decode("utf-8", errors="replace")
             printable = sum(1 for c in txt if c.isprintable() or c in "\r\n\t")
             if len(txt) >= 6 and printable / len(txt) >= 0.75:
-                decoded_b64.append(txt[:500])
+                decoded_b64.append(txt)
 
     # Include any hidden tag payload in analysis text so commands hidden in tags are caught too
     combined = decar
@@ -1865,7 +1885,7 @@ def _deobfuscate_template(text: str) -> Tuple[str, List[str], List[Tuple[str, st
     if decoded_b64:
         combined += "\n" + "\n".join(decoded_b64)
 
-    return combined, decoded_b64, unicode_hits
+    return combined, decoded_b64, unicode_hits, limited
 
 
 def analyze_template_text(
@@ -1925,7 +1945,13 @@ def analyze_template_text(
         ))
         strong_labels.append(L("Oversized template", "Übergroße Vorlage"))
 
-    norm_text, decoded_b64, unicode_hits = _deobfuscate_template(work)
+    norm_text, decoded_b64, unicode_hits, limited = _deobfuscate_template(work)
+    if limited:
+        findings.append(RuleFinding(
+            "COV-001", L("Template normalization limit", "Grenze der Vorlagenprüfung"),
+            "abdeckung", "HINWEIS", 20, "hoch", template_key,
+            L("Only some expressions could be normalized.", "Nur ein Teil der Ausdrücke konnte vereinfacht werden."),
+            L("Review the original template.", "Originalvorlage prüfen."), template_key))
 
     # 1. Unicode smuggling checks
     for ukind, detail in unicode_hits:
@@ -2652,6 +2678,8 @@ def scan_zero_scale_blocks(
                     # Keep bounded stream for embedded binary/text signature check
                     if len(tensor_stream) < (256 << 10):
                         tensor_stream.extend(unused)
+                    else:
+                        rep.mode = "unvollständig (Budget)"
 
                 done += got_blks
             if done < r_count and deep:
@@ -2689,7 +2717,8 @@ def scan_zero_scale_blocks(
                         tensor_flagged = True
             lbl_zs_txt = L("Readable text in zero-scale weight blocks", "Lesbarer Text in Nullskalen-Blöcken")
             if lbl_zs_txt not in content_seen:
-                if _check_zero_scale_text(ts_bytes[:16384], layout.byte_multi_weight):
+                if any(_check_zero_scale_text(ts_bytes[pos:pos + 16384], layout.byte_multi_weight)
+                       for pos in range(0, len(ts_bytes), 16384)):
                     content_seen.add(lbl_zs_txt)
                     rep.content_hits.append(lbl_zs_txt)
                     tensor_flagged = True
@@ -3117,7 +3146,7 @@ def scan_gguf(
     for mk, value in list(hdr.meta.items()) + hdr.extra_text:
         if isinstance(value, str) and mk not in all_tpls and len(value) >= 4:
             mf, m_strong, _, _, _ = analyze_template_text(value, f"meta:{mk}")
-            findings.extend(f for f in mf if f.score >= 40)
+            findings.extend(f for f in mf if f.score >= 40 or f.id == "COV-001")
             if m_strong:
                 findings.append(RuleFinding(
                     id="TPL-003",
@@ -3136,6 +3165,9 @@ def scan_gguf(
     if progress_cb:
         progress_cb(L("Checking header padding", "Auffüllung nach Dateikopf prüfen"))
     gap_len = hdr.data_start - hdr.header_end
+    if not hdr.tensors:
+        # A vocabulary-only file need not include alignment padding after its header.
+        gap_len = min(gap_len, reader.size - hdr.header_end)
     if gap_len > (1 << 20):
         findings.append(RuleFinding(
             id="FMT-001",
@@ -3695,7 +3727,10 @@ def scan_safetensors(
         ))
 
     # Inspect __metadata__ for hidden prompts/commands
-    meta = obj.get("__metadata__", {})
+    # Some exporters serialize an absent optional metadata map as JSON null.
+    meta = obj.get("__metadata__")
+    if meta is None:
+        meta = {}
     invalid = not isinstance(meta, dict)
     if isinstance(meta, dict):
         for mk, value in meta.items():
@@ -3706,7 +3741,7 @@ def scan_safetensors(
     if invalid:
         findings.append(_risk("FMT-001", "__metadata__", L("Expected string metadata", "Textwerte in Metadaten erwartet"), "__metadata__"))
         coverage["metadaten"] = "fehlerhaft"
-    elif "__metadata__" in obj:
+    elif obj.get("__metadata__") is not None:
         coverage["metadaten"] = "vollständig"
 
     # Validate tensor intervals & dtypes
@@ -4388,7 +4423,10 @@ class _ArchiveScan:
             if depth >= MAX_ARCHIVE_DEPTH:
                 raise ScanLimitError("Archive depth")
             with _open_zip(io.BytesIO(data)) as nested:
-                self.zip(nested, name + ":", depth + 1)
+                kind = "keras" if low.endswith(".keras") else "npz" if low.endswith(".npz") else ""
+                if low.endswith(_PICKLE_SUFFIXES):
+                    kind = "torch"
+                self.zip(nested, name + ":", depth + 1, kind)
         elif low.endswith(_PICKLE_SUFFIXES):
             pf, self.coverage["pickle:" + name], _ = analyze_pickle_bytes(data, name)
             self.findings.extend(pf)
@@ -4484,11 +4522,11 @@ class _ArchiveScan:
             except _MEMBER_ERRORS as exc:
                 self.coverage[name] = "unvollständig (Budget)" if isinstance(exc, ScanLimitError) else "unvollständig"
         if kind == "keras" and not config:
-            self.coverage["config.json"] = "unvollständig"
+            self.coverage[parent + "config.json"] = "unvollständig"
         if kind == "torch" and not pickle_found:
-            self.coverage["pickle"] = "unvollständig"
+            self.coverage[parent + "pickle"] = "unvollständig"
         if kind == "npz" and not array_found:
-            self.coverage["npy"] = "unvollständig"
+            self.coverage[parent + "npy"] = "unvollständig"
         self.coverage[parent + "zip_mitglieder"] = f"vollständig ({checked} relevante Mitglieder)"
 
     def tar(self, archive: tarfile.TarFile) -> None:
