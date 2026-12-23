@@ -3,6 +3,7 @@
 
 const { spawn, spawnSync } = require("child_process");
 const path = require("path");
+const { isatty } = require("node:tty");
 
 const SCRIPT_PATH = path.join(__dirname, "..", "python", "gguf_check.py");
 const userArgs = process.argv.slice(2);
@@ -104,7 +105,7 @@ if (!py) {
 }
 
 const finalArgs = [...py.prefix, SCRIPT_PATH];
-if (shouldAutoTui(userArgs) && process.stdin.isTTY && process.stdout.isTTY) {
+if (shouldAutoTui(userArgs) && isatty(0) && isatty(1)) {
   finalArgs.push("--tui");
 }
 finalArgs.push(...userArgs);
@@ -119,23 +120,18 @@ const noop = () => {};
 process.on("SIGINT", noop);
 
 // Wait for terminal restoration before yielding the foreground job to the shell.
-const jobControl = process.platform !== "win32" && process.stdin.isTTY &&
+const jobControl = process.platform !== "win32" && isatty(0) &&
   finalArgs.some(arg => ["--tui", "--interactive", "-i"].includes(arg));
 if (jobControl) {
   childEnv.GGUF_CHECK_JOB_PARENT = String(process.pid);
   process.on("SIGTSTP", noop);
+  process.on("SIGUSR2", () => process.kill(process.pid, "SIGSTOP"));
 }
 const child = spawn(py.cmd, finalArgs, {
-  stdio: jobControl ? ["inherit", "inherit", "inherit", "pipe"] : "inherit",
+  stdio: "inherit",
   env: childEnv,
   windowsHide: false,
 });
-
-if (jobControl && child.stdio[3]) {
-  child.stdio[3].on("data", data => {
-    if (data.includes("Z")) process.kill(process.pid, "SIGSTOP");
-  });
-}
 
 for (const name of ["SIGTERM", "SIGHUP"]) {
   process.on(name, () => {

@@ -8427,13 +8427,12 @@ class RawTerminal:
         if sig == signal.SIGTSTP:
             self.__exit__()
             # Tell our launcher to stop only after terminal restoration.
-            if os.environ.get("GGUF_CHECK_JOB_PARENT") == str(os.getppid()):
+            parent = os.getppid()
+            if parent > 1 and os.environ.get("GGUF_CHECK_JOB_PARENT") == str(parent):
                 try:
-                    kind = os.fstat(3).st_mode
-                    if not (stat.S_ISSOCK(kind) or stat.S_ISFIFO(kind)):
-                        return 129
-                    os.write(3, b"Z")
-                except OSError:
+                    if os.getpgid(parent) == os.getpgrp():
+                        os.kill(parent, signal.SIGUSR2)
+                except ProcessLookupError:
                     return 129
             os.kill(os.getpid(), signal.SIGSTOP)
             self.__enter__()
@@ -8447,8 +8446,13 @@ class RawTerminal:
         if self._active:
             self._active = False
             try:
-                sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l\x1b[0m")
-                sys.stdout.flush()
+                restore = "\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l\x1b[0m"
+                if os.name == "posix":
+                    # Avoid a buffered retry at interpreter shutdown after a hangup.
+                    os.write(sys.stdout.fileno(), restore.encode("ascii"))
+                else:
+                    sys.stdout.write(restore)
+                    sys.stdout.flush()
             except Exception:
                 pass
         if os.name == "nt":
@@ -10567,7 +10571,13 @@ def run_tui_app(
                 dirty = True
             if dirty:
                 frame = app.render_frame(cur_size[0], cur_size[1])
-                term.present(frame)
+                try:
+                    term.present(frame)
+                except OSError as exc:
+                    if exc.errno not in (errno.EIO, errno.ENXIO, errno.EPIPE):
+                        raise
+                    app.exit_code = 129
+                    break
                 dirty = False
             pending = term.process_signal()
             if pending:
@@ -11148,9 +11158,11 @@ if __name__ == "__main__":
             code = main()
         finally:
             sys.stdout.flush()
-    except BrokenPipeError:
-        # Keep interpreter shutdown from flushing the closed pipe a second time.
+    except OSError as exc:
+        # A detached PTY may fail only at the final flush of a buffered frame.
+        if exc.errno not in (errno.EPIPE, errno.EIO, errno.ENXIO):
+            raise
         with open(os.devnull, "w") as sink:
             os.dup2(sink.fileno(), sys.stdout.fileno())
-        code = 2
+        code = 2 if exc.errno == errno.EPIPE else 129
     sys.exit(code)

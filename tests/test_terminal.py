@@ -193,3 +193,54 @@ os.execv(sys.argv[1], sys.argv[1:])
                 stop_children(proc.pid)
             os.close(master)
             proc.wait(timeout=3)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required")
+    def test_disconnect_after_first_frame(self) -> None:
+        import pty
+        import select
+
+        direct = [sys.executable, "-B", str(SCRIPT)]
+        node = ["node", str(SCRIPT.parents[1] / "bin/gguf-check.js")]
+        for command, redraw in ((direct, False), (direct, True), (node, False)):
+            with self.subTest(launcher=command[0], redraw=redraw):
+                master, slave = pty.openpty()
+                proc = subprocess.Popen(
+                    command + ["--tui"],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    env=dict(
+                        PATH=os.environ["PATH"],
+                        HOME=str(self.root),
+                        TERM="xterm",
+                        GGUF_CHECK_PYTHON=sys.executable,
+                    ),
+                )
+                os.close(slave)
+                try:
+                    data = bytearray()
+                    deadline = time.monotonic() + 4
+                    while b"2026l" not in data and time.monotonic() < deadline:
+                        if select.select([master], [], [], 0.1)[0]:
+                            data.extend(os.read(master, 16384))
+                    self.assertIn(b"2026l", data)
+                    if redraw:
+                        os.write(master, b"\x04")
+                        self.assertTrue(select.select([master], [], [], 1)[0])
+                        time.sleep(0.1)
+                    os.close(master)
+                    master = -1
+                    self.assertIn(proc.wait(timeout=3), (129, 130))
+                finally:
+                    if master >= 0:
+                        os.close(master)
+                    if proc.poll() is None:
+                        for pid in subprocess.run(
+                            ["pgrep", "-P", str(proc.pid)], capture_output=True
+                        ).stdout.split():
+                            try:
+                                os.kill(int(pid), signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        proc.kill()
+                        proc.wait(timeout=2)
