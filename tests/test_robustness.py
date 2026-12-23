@@ -33,6 +33,7 @@ class RobustnessTests(OfflineCase):
         ):
             self.assertEqual(terminal.read_event(), ("EOF", None))
 
+    @unittest.skipIf(os.name == "nt", "Windows forbids control characters in names")
     def test_untrusted_path(self) -> None:
         path = self.write("file\t\x1b]0;fixture\x07\u202e.gguf", gguf())
         page = self.root / "report.html"
@@ -239,18 +240,25 @@ class RobustnessTests(OfflineCase):
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "POSIX launcher")
     def test_signalled_child(self) -> None:
-        stub = self.write(
-            "python-stub",
-            b"#!/bin/sh\nif [ \"$1\" = '-c' ]; then exit 0; fi\nkill -TERM $$\n",
-        )
-        stub.chmod(0o700)
+        # Simulate the event from Node without running a replacement interpreter.
+        script = """
+        const cp = require('child_process');
+        cp.spawnSync = () => ({status: 0});
+        cp.spawn = () => {
+          const child = new (require('events').EventEmitter)();
+          process.nextTick(() => child.emit('exit', null, 'SIGTERM'));
+          return child;
+        };
+        require(process.argv[1]);
+        """
         proc = subprocess.run(
             [
                 "node",
+                "-e",
+                script,
                 str(test_cli.SCRIPT.parents[1] / "bin/gguf-check.js"),
-                "--version",
             ],
-            env={"PATH": os.environ["PATH"], "GGUF_CHECK_PYTHON": str(stub)},
+            env={"PATH": os.environ["PATH"]},
             timeout=5,
             capture_output=True,
         )

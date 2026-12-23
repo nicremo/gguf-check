@@ -145,19 +145,26 @@ class DetectionTests(OfflineCase):
             )
 
         path = self.root / "x.gguf"
-        _build_gguf_raw(
-            str(path),
-            kv=[
-                ("tokenizer.ggml.model", 8, _gstr("gemma4")),
-                ("tokenizer.ggml.tokens", 9, array(["a", "b"])),
-                ("tokenizer.ggml.token_type", 9, struct.pack("<IQii", 5, 2, 1, 1)),
-                ("tokenizer.ggml.merges", 9, array(["a b"])),
-            ],
-        )
-        self.assertIn(
-            "TOK-001",
-            [r["id"] for r in self.scan("x.gguf", path.read_bytes())["regeln"]],
-        )
+        for include_types in (True, False):
+            with self.subTest(include_types=include_types):
+                metadata = [
+                    ("tokenizer.ggml.model", 8, _gstr("gemma4")),
+                    ("tokenizer.ggml.tokens", 9, array(["a", "b"])),
+                    ("tokenizer.ggml.merges", 9, array(["a b"])),
+                ]
+                if include_types:
+                    metadata.append(
+                        (
+                            "tokenizer.ggml.token_type",
+                            9,
+                            struct.pack("<IQii", 5, 2, 1, 1),
+                        )
+                    )
+                _build_gguf_raw(str(path), kv=metadata)
+                self.assertIn(
+                    "TOK-001",
+                    [r["id"] for r in self.scan("x.gguf", path.read_bytes())["regeln"]],
+                )
 
     def test_strata(self) -> None:
         result = self.scan("x.strata", b"STRATA\x00\x01" + bytes(64))

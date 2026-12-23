@@ -2596,10 +2596,11 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
     findings: List[RuleFinding] = []
     tok_ref = hdr.tokenizer_refs.get("tokenizer.ggml.tokens")
     typ_ref = hdr.tokenizer_refs.get("tokenizer.ggml.token_type")
-    if not tok_ref or not typ_ref:
+    if not tok_ref:
         return findings
     t_et, t_cnt, t_off = tok_ref
-    y_et, y_cnt, y_off = typ_ref
+    # Merge validation is independent of the optional type table.
+    y_et, y_cnt, y_off = typ_ref or (5, t_cnt, 0)
     if t_et != 8 or y_et not in (4, 5) or t_cnt == 0 or t_cnt > 1_000_000:
         return findings
     if t_cnt != y_cnt:
@@ -2624,7 +2625,7 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
     pos = y_off
     done = 0
     chunk_items = 16384
-    while done < y_cnt:
+    while typ_ref and done < y_cnt:
         take = min(chunk_items, y_cnt - done)
         raw = reader.read_at(pos, take * 4)
         if len(raw) < take * 4:
@@ -2689,7 +2690,7 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
             konfidenz="hoch",
             region="tokenizer.ggml.tokens",
             beleg="; ".join(suspicious_unused),
-            bedeutung=L("A token marked UNUSED contains command or instruction text.", "Ein als UNUSED gekennzeichneter Token enthält Befehls- oder Anweisungstext."),
+            bedeutung=L("A vocabulary entry contains command or instruction text.", "Ein Eintrag im Wortschatz enthält einen Befehl oder eine Anweisung."),
             aktion=L("Inspect this model closely and verify its source.", "Modell genauer prüfen und Quelle verifizieren."),
         ))
 
