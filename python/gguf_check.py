@@ -20,6 +20,7 @@ Standard library only (Python 3.8+), strictly read-only on scanned files.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import binascii
 import bz2
@@ -2766,6 +2767,26 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
     return findings
 
 
+def _coverage_rank(value: str) -> int:
+    if value.startswith(("fehlerhaft", "verschlüsselt")):
+        return 3
+    if value.startswith(("unvollständig", "eingeschränkt", "nicht geprüft")):
+        return 2
+    return int(value.startswith("Stichprobe"))
+
+
+class Coverage(dict):
+    """Keep the least complete result even when a member name occurs twice."""
+
+    def __setitem__(self, key: str, value: str) -> None:
+        if key not in self or _coverage_rank(value) > _coverage_rank(self[key]):
+            super().__setitem__(key, value)
+
+
+def _partial(coverage: Dict[str, str]) -> bool:
+    return any(_coverage_rank(v) >= 2 for v in coverage.values())
+
+
 def _finalize_artifact_result(
     res: Dict[str, Any],
     findings: List[RuleFinding],
@@ -2787,10 +2808,13 @@ def _finalize_artifact_result(
     has_susp = any(f.schweregrad == "AUFFÄLLIG" for f in ordered) or max_score >= 40
     has_hint = any(f.schweregrad == "HINWEIS" for f in ordered) or max_score > 0
 
-    partial = any(v.startswith(("unvollständig", "eingeschränkt", "verschlüsselt", "fehlerhaft")) for v in coverage.values())
+    for finding in findings:
+        if finding.id == "COV-001":
+            coverage[finding.region or "scan"] = "unvollständig (Budget)"
+    partial = _partial(coverage)
     if partial:
-        for key in ("zip_mitglieder", "tar_mitglieder"):
-            if coverage.get(key, "").startswith("vollständig"):
+        for key in list(coverage):
+            if key.endswith(("zip_mitglieder", "tar_mitglieder")) and coverage[key].startswith("vollständig"):
                 coverage[key] = "unvollständig"
     if not unclear_reason and partial:
         unclear_reason = L("Part of this file could not be checked. See coverage.", "Teile der Datei konnten nicht geprüft werden. Details stehen unter Abdeckung.")
@@ -2858,7 +2882,7 @@ def scan_gguf(
         "vorlagen": {},
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     unclear_reason: Optional[str] = None
 
     if progress_cb:
@@ -3487,7 +3511,7 @@ def scan_safetensors(
         "regeln": [],
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     unclear_reason: Optional[str] = None
 
     if progress_cb:
@@ -3750,6 +3774,8 @@ _PICKLE_HIGH_MODULES: Set[str] = {
     "code", "bdb", "pdb", "asyncio", "multiprocessing", "threading", "signal",
 }
 _PICKLE_HIGH_PAIRS: Set[Tuple[str, str]] = {
+    ("io", "FileIO"), ("_io", "FileIO"), ("profile", "run"), ("profile", "runctx"),
+    ("traceback", "FrameSummary"),
     ("builtins", "__import__"), ("__builtin__", "__import__"),
     ("builtins", "getattr"), ("builtins", "setattr"), ("builtins", "delattr"),
     ("builtins", "open"), ("__builtin__", "open"), ("io", "open"),
@@ -3761,7 +3787,7 @@ _PICKLE_HIGH_PAIRS: Set[Tuple[str, str]] = {
     ("transformers.dynamic_module_utils", "get_class_from_dynamic_module"),
 }
 _PICKLE_SAFE_WEIGHTS_PAIRS: Set[Tuple[str, str]] = {
-    ("collections", "OrderedDict"),
+    ("collections", "OrderedDict"), ("collections", "defaultdict"),
     ("torch._utils", "_rebuild_tensor"),
     ("torch._utils", "_rebuild_tensor_v2"),
     ("torch._utils", "_rebuild_tensor_v3"),
@@ -3845,6 +3871,9 @@ _MARK_SENTINEL = object()
 
 def _classify_pickle_symbol(mod: str, name: str) -> Tuple[str, int, str]:
     """Return (level, score, reason) where level in ('safe','critical','high','unknown')."""
+    if "." in name:
+        prefix, name = name.rsplit(".", 1)
+        mod += "." + prefix
     root_mod = mod.split(".", 1)[0]
     if (mod, name) in _PICKLE_SAFE_WEIGHTS_PAIRS:
         return "safe", 0, ""
@@ -3871,7 +3900,7 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
     memo: Dict[Any, Any] = {}
     ops = 0
     seen_hits: Set[Tuple[str, str, str]] = set()
-    coverage = "vollständig"
+    coverage = "vollständig" if 0 < len(data) <= MAX_PICKLE_BYTES else "unvollständig (Pickle)"
 
     def _record_call(opname: str, target: Any, pos: Optional[int]) -> None:
         nonlocal coverage
@@ -3981,8 +4010,9 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                 continue
             elif name == "STOP":
                 tail = data[stream.tell():stream.tell() + 4096]
-                if tail.startswith(b"MZ") and verify_pe_header(tail):
-                    findings.append(_risk("BIN-001", region, L("Program after Pickle data", "Programm hinter den Pickle-Daten"), "PE"))
+                marker = _program_marker(tail)
+                if marker:
+                    findings.append(_risk("BIN-001", region, L("Program after Pickle data", "Programm hinter den Pickle-Daten"), marker))
                 stack.clear()
                 memo.clear()
                 continue
@@ -4214,6 +4244,167 @@ def _zip_member(zf: zipfile.ZipFile, entry: zipfile.ZipInfo, remaining: int,
     return data
 
 
+_PICKLE_SUFFIXES = (".pt", ".pth", ".ckpt", ".bin", ".pkl", ".pickle", ".dill")
+_TEMPLATE_SUFFIXES = (".jinja", ".jinja2", ".j2")
+_MEMBER_ERRORS = (ValueError, EOFError, OSError, zipfile.BadZipFile, tarfile.TarError,
+                  zlib.error, NotImplementedError, RecursionError, ScanLimitError)
+
+
+class _ArchiveScan:
+    """One budget for all siblings and descendants. Never extract members to disk."""
+
+    def __init__(self, coverage: Coverage, findings: List[RuleFinding]) -> None:
+        self.coverage = coverage
+        self.findings = findings
+        self.remaining = MAX_ARCHIVE_TOTAL_BYTES
+        self.entries = MAX_ARCHIVE_MEMBERS
+
+    def _reserve(self, size: int, limit: int) -> None:
+        # Charge before reading so a failing CRC or decoder cannot restore the budget.
+        if not 0 <= size <= min(self.remaining, MAX_ARCHIVE_MEMBER_BYTES, limit):
+            raise ScanLimitError("Member size")
+        self.remaining -= size
+
+    def _inspect(self, name: str, data: bytes, depth: int) -> None:
+        low = name.lower()
+        if data.startswith(b"PK\x03\x04"):
+            if depth >= MAX_ARCHIVE_DEPTH:
+                raise ScanLimitError("Archive depth")
+            with _open_zip(io.BytesIO(data)) as nested:
+                self.zip(nested, name + ":", depth + 1)
+        elif low.endswith(_PICKLE_SUFFIXES):
+            pf, self.coverage["pickle:" + name], _ = analyze_pickle_bytes(data, name)
+            self.findings.extend(pf)
+        elif low.endswith(".npy"):
+            nf, self.coverage["npy:" + name], _ = _read_npy(io.BytesIO(data), len(data), name, len(data))
+            self.findings.extend(nf)
+        elif low.endswith((".h5", ".hdf5")):
+            self.coverage[name] = "Stichprobe" if data.startswith(b"\x89HDF\r\n\x1a\n") else "fehlerhaft"
+            _check_hdf_sample(data[:4 << 20], data[-(1 << 20):], self.findings)
+        elif low.endswith(".py"):
+            if _PY_DANGEROUS_RE.search(data.decode("utf-8", "replace")):
+                self.findings.append(_risk("REPO-002", name, L("System access in bundled code", "Systemzugriff im mitgelieferten Code"), name))
+            self.findings.append(RuleFinding(
+                "REPO-001", L("Bundled source code", "Mitgelieferter Quellcode"), "code", "HINWEIS",
+                28, "hoch", escape_terminal(name, 100), L("Archive includes code.", "Archiv enthält Code."),
+                L("Verify model origin.", "Herkunft des Modells prüfen."), name))
+        elif low.endswith(("config.json", "metadata.json", "chat_template.json")):
+            obj, duplicates = _json_loads_check_dups(data.decode("utf-8"))
+            if duplicates:
+                self.coverage[name] = "unvollständig"
+            _walk_keras_config(obj, name, self.findings)
+            if isinstance(obj, dict) and "chat_template" in obj:
+                template = obj["chat_template"]
+                if isinstance(template, str):
+                    self.findings.extend(analyze_template_text(template, name)[0])
+                else:
+                    self.coverage[name] = "unvollständig"
+            self.coverage[name] = "vollständig"
+        elif low.endswith(_TEMPLATE_SUFFIXES) or "modelfile" in low:
+            self.findings.extend(analyze_template_text(data.decode("utf-8", "replace"), name)[0])
+        else:
+            self.coverage[name] = "unvollständig"
+
+    def _kind(self, path: str) -> Optional[int]:
+        low = path.lower().replace("\\", "/")
+        if ".." in low.split("/") or low.startswith("/"):
+            self.findings.append(RuleFinding(
+                "REF-001", L("Unsafe archive path", "Unsicherer Archivpfad"), "archiv", "AUFFÄLLIG",
+                75, "hoch", escape_terminal(path, 100), L("Path traversal.", "Pfadausbruch."),
+                L("Do not extract this archive.", "Archiv nicht entpacken."), path))
+        base = low.rsplit("/", 1)[-1]
+        if low.endswith(".py"):
+            return 512 << 10
+        if base in MODEL_CONFIG_NAMES or base == "metadata.json" or base.startswith("modelfile.") or low.endswith((".modelfile",) + _TEMPLATE_SUFFIXES):
+            return MAX_JSON_CONFIG_BYTES
+        if low.endswith(_PICKLE_SUFFIXES + (".zip", ".keras", ".npz", ".npy", ".h5", ".hdf5")):
+            return MAX_ARCHIVE_MEMBER_BYTES
+        if os.path.splitext(low)[1] in MODEL_EXTENSIONS | ARCHIVE_EXTENSIONS or low.endswith((".strata", ".7z", ".dill", *MODEL_INDEX_SUFFIXES)):
+            self.coverage[path] = "unvollständig"
+        return None
+
+    def zip(self, zf: zipfile.ZipFile, parent: str = "", depth: int = 0, kind: str = "") -> None:
+        checked = 0
+        config = pickle_found = array_found = False
+        for entry in zf.infolist():
+            if self.entries <= 0:
+                self.coverage[parent + "zip_mitglieder"] = "unvollständig (Mitglieder-Limit)"
+                break
+            self.entries -= 1
+            name = parent + entry.filename
+            low = entry.filename.lower()
+            limit = self._kind(entry.filename)
+            if entry.flag_bits & 1:
+                self.coverage[name] = "verschlüsselt"
+                continue
+            if entry.is_dir() or limit is None:
+                continue
+            try:
+                stored = entry.compress_type == zipfile.ZIP_STORED and entry.compress_size == entry.file_size
+                if stored and low.endswith(".npy"):
+                    cap = min(self.remaining, entry.file_size, limit)
+                    self._reserve(cap, limit)
+                    with zf.open(entry) as stream:
+                        nf, self.coverage["npy:" + name], used = _read_npy(stream, entry.file_size, name, cap)
+                    self.remaining += cap - used
+                    self.findings.extend(nf)
+                else:
+                    if stored and low.endswith((".h5", ".hdf5")):
+                        size = min(4 << 20, entry.file_size)
+                        self._reserve(size, limit)
+                        with zf.open(entry) as stream:
+                            data = stream.read(size)
+                    else:
+                        if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                            raise NotImplementedError("ZIP compression")
+                        self._reserve(entry.file_size, limit)
+                        try:
+                            data = _zip_member(zf, entry, entry.file_size, limit)
+                        except _MEMBER_ERRORS:
+                            self.remaining = max(0, self.remaining - 1)
+                            raise
+                    self._inspect(name, data, depth)
+                config |= low == "config.json"
+                pickle_found |= low.endswith(_PICKLE_SUFFIXES)
+                array_found |= low.endswith(".npy")
+                checked += 1
+            except _MEMBER_ERRORS as exc:
+                self.coverage[name] = "unvollständig (Budget)" if isinstance(exc, ScanLimitError) else "unvollständig"
+        if kind == "keras" and not config:
+            self.coverage["config.json"] = "unvollständig"
+        if kind == "torch" and not pickle_found:
+            self.coverage["pickle"] = "unvollständig"
+        if kind == "npz" and not array_found:
+            self.coverage["npy"] = "unvollständig"
+        self.coverage[parent + "zip_mitglieder"] = f"vollständig ({checked} relevante Mitglieder)"
+
+    def tar(self, archive: tarfile.TarFile) -> None:
+        for entry in archive:
+            if self.entries <= 0:
+                self.coverage["tar_mitglieder"] = "unvollständig (Mitglieder-Limit)"
+                break
+            self.entries -= 1
+            limit = self._kind(entry.name)
+            if limit is None:
+                continue
+            if not entry.isfile():
+                self.coverage[entry.name] = "unvollständig"
+                continue
+            try:
+                self._reserve(entry.size, limit)
+                stream = archive.extractfile(entry)
+                if stream is None:
+                    raise tarfile.ReadError("TAR entry")
+                with stream:
+                    data = stream.read(entry.size + 1)
+                if len(data) != entry.size:
+                    raise tarfile.ReadError("TAR size")
+                self._inspect(entry.name, data, 0)
+            except _MEMBER_ERRORS:
+                self.coverage[entry.name] = "unvollständig"
+        self.coverage["tar_mitglieder"] = "vollständig"
+
+
 def scan_pickle_or_pytorch(
     reader: SafeFileReader,
     label: str,
@@ -4235,7 +4426,7 @@ def scan_pickle_or_pytorch(
         "regeln": [],
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     unclear_reason: Optional[str] = None
 
     head = reader.read_at(0, 64)
@@ -4255,77 +4446,7 @@ def scan_pickle_or_pytorch(
                     pf, status, _ = analyze_pickle_bytes(prefix, "zip:prefix")
                     findings.extend(pf)
                     coverage["pickle:prefix"] = status if start == len(prefix) else "unvollständig (Budget)"
-                if len(infos) > MAX_ARCHIVE_MEMBERS:
-                    coverage["zip_mitglieder"] = "unvollständig (Mitglieder-Limit)"
-                    infos = infos[:MAX_ARCHIVE_MEMBERS]
-                else:
-                    coverage["zip_mitglieder"] = "vollständig"
-                decompressed = 0
-                pkl_found = 0
-                for zi in infos:
-                    zname = zi.filename
-                    if ".." in zname.replace("\\", "/").split("/") or zname.startswith(("/", "\\")):
-                        findings.append(RuleFinding(
-                            id="REF-001",
-                            titel=L("Zip-Slip path traversal in model archive", "Zip-Slip-Pfad im Modell-Archiv"),
-                            kategorie="archiv",
-                            schweregrad="AUFFÄLLIG",
-                            score=75,
-                            konfidenz="hoch",
-                            region=zname,
-                            beleg=L("Unsafe archive path: ", "Unsicherer Archivpfad: ") + f"{escape_terminal(zname, 100)}",
-                            bedeutung=L("Archive entry attempts to write outside the extraction directory.", "Archiv-Eintrag versucht, beim Entpacken außerhalb des Zielordners zu schreiben."),
-                            aktion=L("Do not extract this archive and isolate the file.", "Archiv nicht entpacken und Datei isolieren."),
-                        ))
-                    if zi.flag_bits & 0x1:
-                        coverage[f"zip:{zname}"] = "verschlüsselt"
-                        continue
-                    lower_z = zname.lower()
-                    if lower_z.endswith((".pkl", ".pickle", ".dill")):
-                        pkl_found += 1
-                        if zi.file_size > MAX_ARCHIVE_MEMBER_BYTES or (decompressed + zi.file_size) > MAX_ARCHIVE_TOTAL_BYTES:
-                            coverage[f"pickle:{zname}"] = "unvollständig (Größenlimit)"
-                            continue
-                        pdata = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - decompressed)
-                        decompressed += len(pdata)
-                        pf, pcov, _ = analyze_pickle_bytes(pdata, region=f"zip:{zname}")
-                        findings.extend(pf)
-                        coverage[f"pickle:{zname}"] = pcov
-                    elif lower_z.endswith(".npy"):
-                        remaining = MAX_ARCHIVE_TOTAL_BYTES - decompressed
-                        if zi.compress_type == zipfile.ZIP_STORED and zi.compress_size == zi.file_size:
-                            with zf.open(zi) as mf:
-                                nf, ncov, used = _read_npy(mf, zi.file_size, f"zip:{zname}", remaining)
-                        else:
-                            # Compressed arrays cannot be length-checked from the header alone.
-                            data = _zip_member(zf, zi, remaining)
-                            used = len(data)
-                            nf, ncov, _ = _read_npy(io.BytesIO(data), used, f"zip:{zname}", remaining)
-                        decompressed += used
-                        findings.extend(nf)
-                        coverage[f"npy:{zname}"] = ncov
-                    elif "/code/" in lower_z and lower_z.endswith(".py"):
-                        if zi.file_size <= (512 << 10) and decompressed + zi.file_size <= MAX_ARCHIVE_TOTAL_BYTES:
-                            script = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - decompressed, 512 << 10)
-                            decompressed += len(script)
-                            if _PY_DANGEROUS_RE.search(script.decode("utf-8", "replace")):
-                                findings.append(_risk("REPO-002", zname, L("System access in bundled code", "Systemzugriff im mitgelieferten Code"), zname))
-                        else:
-                            coverage[zname] = "unvollständig (Budget)"
-                        findings.append(RuleFinding(
-                            id="REPO-001",
-                            titel=L("Archive contains executable TorchScript code", "Enthält ausführbaren TorchScript-Code im Archiv"),
-                            kategorie="code",
-                            schweregrad="HINWEIS",
-                            score=28,
-                            konfidenz="hoch",
-                            region=f"zip:{zname}",
-                            beleg=L(f"TorchScript file {escape_terminal(zname, 90)}", f"TorchScript-Datei {escape_terminal(zname, 90)}"),
-                            bedeutung=L("TorchScript archives contain executable code; load only from trusted sources.", "TorchScript-Archive enthalten Python-ähnlichen Code; nur aus vertrauenswürdiger Quelle laden."),
-                            aktion=L("Verify model origin.", "Herkunft des Modells prüfen."),
-                        ))
-                if pkl_found == 0 and res["format"] == "PyTorch-ZIP":
-                    coverage["pickle"] = "keine .pkl-Mitglieder gefunden"
+                _ArchiveScan(coverage, findings).zip(zf, kind="npz" if res["format"] == "NumPy-NPZ" else "torch")
         except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
             unclear_reason = L(f"Corrupt ZIP archive: {exc}", f"Beschädigtes ZIP-Archiv: {exc}")
             coverage["zip"] = "fehlerhaft"
@@ -4345,15 +4466,16 @@ def scan_pickle_or_pytorch(
             if head.startswith(b"\x1f\x8b"):
                 with gzip.GzipFile(fileobj=io.BytesIO(raw_comp)) as gz:
                     decomp = gz.read(MAX_PICKLE_BYTES)
-            elif head.startswith(b"BZh"):
-                decoder = bz2.BZ2Decompressor()
+            else:
+                if head.startswith(b"BZh"):
+                    decoder = bz2.BZ2Decompressor()
+                elif head.startswith(b"\xfd7zXZ\x00"):
+                    decoder = lzma.LZMADecompressor(memlimit=64 << 20)
+                else:
+                    decoder = zlib.decompressobj()
                 decomp = decoder.decompress(raw_comp, max_length=MAX_PICKLE_BYTES)
                 if not decoder.eof or decoder.unused_data:
-                    coverage["dekompression"] = "unvollständig (Budget)"
-            elif head.startswith(b"\xfd7zXZ\x00"):
-                decomp = lzma.LZMADecompressor(memlimit=64 << 20).decompress(raw_comp, max_length=MAX_PICKLE_BYTES)
-            else:
-                decomp = zlib.decompressobj().decompress(raw_comp, MAX_PICKLE_BYTES)
+                    coverage["dekompression"] = "unvollständig"
             if len(raw_comp) < reader.size or not decomp or len(decomp) >= MAX_PICKLE_BYTES:
                 coverage["dekompression"] = "unvollständig (Budget)"
         except Exception as exc:
@@ -4392,34 +4514,22 @@ def _read_npy(stream: Any, size: int, region: str, budget: int) -> Tuple[List[Ru
     data = prefix + stream.read(end - 12)
     if len(data) != end or b"descr" not in data:
         return [], "unvollständig (NPY)", len(data)
-    if _NPY_OBJECT.search(data[offset:].decode("latin1")):
-        data += stream.read(min(cap - end, MAX_PICKLE_BYTES))
-        if len(data) < size:
-            return _inspect_npy_bytes(data, region)[0], "unvollständig (Budget)", len(data)
-    findings, status = _inspect_npy_bytes(data, region)
-    return findings, status, len(data)
-
-
-_NPY_OBJECT = re.compile(r"""['"][|<>]?O[0-9]*['"]""")
-
-
-def _inspect_npy_bytes(data: bytes, region: str) -> Tuple[List[RuleFinding], str]:
-    """Check NumPy .npy header; if dtype is Python object ('O'), scan embedded pickle."""
-    if not data.startswith(b"\x93NUMPY") or len(data) < 12:
-        return [], "kein .npy"
-    major = data[6]
-    if major == 1:
-        hlen = struct.unpack_from("<H", data, 8)[0]
-        body_off = 10 + hlen
-        hdr_s = data[10:body_off].decode("latin1", errors="replace")
-    elif major in (2, 3):
-        hlen = struct.unpack_from("<I", data, 8)[0]
-        body_off = 12 + hlen
-        hdr_s = data[12:body_off].decode("utf-8", errors="replace")
-    else:
-        return [], L(f"unknown NPY version {major}", f"unbekannte npy-Version {major}")
-    if _NPY_OBJECT.search(hdr_s):
-        pf, pcov, _ = analyze_pickle_bytes(data[body_off:], region=f"{region}:object_pickle")
+    try:
+        # Keep the literal grammar and AST size bounded. Field names are not dtypes.
+        header = data[offset:].rstrip()
+        if len(header) > 65536 or header.count(b",") > 8192:
+            raise ValueError("NPY header budget")
+        fields = ast.literal_eval(header.decode("utf-8" if prefix[6] == 3 else "latin1"))
+        if not isinstance(fields, dict) or "descr" not in fields:
+            raise ValueError("NPY header")
+        objects = _object_dtype(fields["descr"])
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return [], "unvollständig (NPY)", len(data)
+    if objects:
+        body = stream.read(min(cap - end, MAX_PICKLE_BYTES))
+        pf, pcov, _ = analyze_pickle_bytes(body, region=f"{region}:object_pickle")
+        if not body or end + len(body) != size:
+            pcov = "unvollständig (Budget)"
         if not pf:
             pf.append(RuleFinding(
                 id="PKL-003",
@@ -4433,8 +4543,21 @@ def _inspect_npy_bytes(data: bytes, region: str) -> Tuple[List[RuleFinding], str
                 bedeutung=L("Object-dtype NumPy arrays run Pickle deserialization when loaded with allow_pickle=True.", "NumPy-Dateien mit Objekt-Typ führen beim Laden mit allow_pickle=True Pickle-Deserialisierung aus."),
                 aktion=L("Load only from a trusted source.", "Nur aus vertrauenswürdiger Quelle laden."),
             ))
-        return pf, pcov
-    return [], "vollständig (numerisches Array)"
+        return pf, pcov, end + len(body)
+    return [], "vollständig (numerisches Array)", end
+
+
+def _object_dtype(descr: Any) -> bool:
+    if isinstance(descr, str):
+        return re.fullmatch(r"[|<>=]?O[0-9]*", descr) is not None or descr == "object"
+    if isinstance(descr, list):
+        seen = False
+        for field in descr:
+            if not isinstance(field, tuple) or len(field) not in (2, 3):
+                raise ValueError("NPY field")
+            seen |= _object_dtype(field[1])
+        return seen
+    raise ValueError("NPY dtype")
 
 
 # --- Pure-Python Bounded ONNX Protobuf Wire Parser (CVE-2024-27318 / CVE-2025-51480 / CVE-2026-27489) ---
@@ -4710,7 +4833,7 @@ def scan_onnx(
         "regeln": [],
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     unclear_reason: Optional[str] = None
 
     if progress_cb:
@@ -4798,16 +4921,16 @@ def _risk(rule: str, region: str, title: str, evidence: str) -> RuleFinding:
 
 
 def _walk_keras_config(obj: Any, path: str, findings: List[RuleFinding], depth: int = 0) -> None:
-    if depth > 48:
-        return
+    if depth > 48 or (isinstance(obj, list) and len(obj) > 5000):
+        raise ScanLimitError("Keras config")
     if isinstance(obj, dict):
         cls = obj.get("class_name")
         mod = obj.get("module")
         reg = obj.get("registered_name")
         cfg = obj.get("config")
         if (cls in ("TFSMLayer", "get_file", "load_model") or
-                (cls == "function" and isinstance(cfg, str) and cfg.split(".")[-1] in ("get_file", "load_model", "load_op_library")) or
-                (cls in ("StringLookup", "IntegerLookup", "TextVectorization") and isinstance(cfg, dict)
+                (cls == "function" and isinstance(cfg, str) and cfg.split(".")[-1] in ("get_file", "load_model", "load_op_library", "TFSMLayer", "deserialize_keras_object")) or
+                (cls in ("StringLookup", "IntegerLookup", "IndexLookup", "TextVectorization") and isinstance(cfg, dict)
                  and isinstance(cfg.get("vocabulary"), str))):
             findings.append(_risk("KER-001", path, L("Keras layer can open another file", "Keras-Baustein kann weitere Dateien öffnen"), str(cls)))
 
@@ -4870,7 +4993,7 @@ def _walk_keras_config(obj: Any, path: str, findings: List[RuleFinding], depth: 
         for k, v in obj.items():
             _walk_keras_config(v, f"{path}.{k}" if path else k, findings, depth + 1)
     elif isinstance(obj, list):
-        for i, item in enumerate(obj[:5000]):
+        for i, item in enumerate(obj):
             _walk_keras_config(item, f"{path}[{i}]", findings, depth + 1)
 
 
@@ -4895,62 +5018,14 @@ def scan_keras_zip(
         "regeln": [],
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     unclear_reason: Optional[str] = None
 
     if progress_cb:
         progress_cb(L("Inspecting Keras config.json", "Keras-ZIP config.json prüfen"))
     try:
         with _open_zip(_ArchiveView(reader)) as zf:
-            infos = zf.infolist()
-            if len(infos) > MAX_ARCHIVE_MEMBERS:
-                coverage["zip"] = "unvollständig (Mitglieder-Limit)"
-            expanded = 0
-            config_found = False
-            for zi in infos[:MAX_ARCHIVE_MEMBERS]:
-                if zi.flag_bits & 1:
-                    coverage[zi.filename] = "verschlüsselt"
-                    continue
-                zname = zi.filename
-                if ".." in zname.replace("\\", "/").split("/") or zname.startswith(("/", "\\")):
-                    findings.append(RuleFinding(
-                        id="REF-001", titel=L("Zip-Slip path in Keras archive", "Zip-Slip-Pfad in Keras-Archiv"),
-                        kategorie="archiv", schweregrad="AUFFÄLLIG", score=75, konfidenz="hoch",
-                        region=zname, beleg=escape_terminal(zname, 100),
-                        bedeutung=L("Path traversal in ZIP archive.", "Pfadausbruch im ZIP-Archiv."), aktion=L("Do not open this file.", "Datei nicht öffnen."),
-                    ))
-                if zname.lower().endswith((".pickle", ".pkl", ".dill")):
-                    if zi.file_size > MAX_ARCHIVE_MEMBER_BYTES:
-                        coverage[zname] = "unvollständig (Budget)"
-                        continue
-                    payload = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - expanded)
-                    expanded += len(payload)
-                    nested, coverage[zname], _ = analyze_pickle_bytes(payload, zname)
-                    findings.extend(nested)
-                if zname in ("config.json", "metadata.json"):
-                    raw = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - expanded, MAX_JSON_CONFIG_BYTES)
-                    expanded += len(raw)
-                    cfg_obj, _ = _json_loads_check_dups(raw.decode("utf-8", errors="replace"))
-                    _walk_keras_config(cfg_obj, zname, findings)
-                    coverage[zname] = "vollständig"
-                    if zname == "config.json":
-                        config_found = True
-                elif zname.lower().endswith((".h5", ".hdf5")):
-                    remaining = MAX_ARCHIVE_TOTAL_BYTES - expanded
-                    if zi.compress_type == zipfile.ZIP_STORED and zi.compress_size == zi.file_size:
-                        size = min(4 << 20, zi.file_size)
-                        if size > remaining:
-                            coverage[zname] = "unvollständig (Budget)"
-                            continue
-                        with zf.open(zi) as member:
-                            sample = member.read(size)
-                    else:
-                        sample = _zip_member(zf, zi, remaining)
-                    expanded += len(sample)
-                    coverage[zname] = "Stichprobe" if sample.startswith(b"\x89HDF\r\n\x1a\n") else "fehlerhaft"
-                    _check_hdf_sample(sample[:4 << 20], sample[-(1 << 20):], findings)
-            if not config_found:
-                unclear_reason = L("No config.json found in .keras archive", "Keine config.json im .keras-Archiv gefunden")
+            _ArchiveScan(coverage, findings).zip(zf, kind="keras")
     except (zipfile.BadZipFile, ValueError, EOFError, zlib.error) as exc:
         unclear_reason = L(f"Invalid Keras archive: {exc}", f"Ungültiges Keras-Archiv: {exc}")
         coverage["keras_zip"] = "fehlerhaft"
@@ -4980,7 +5055,7 @@ def scan_hdf5(
         "regeln": [],
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     unclear_reason: Optional[str] = None
 
     if progress_cb:
@@ -5059,6 +5134,7 @@ def _check_hdf_sample(sample: bytes, tail: bytes, findings: List[RuleFinding]) -
 # --- Hugging Face / MLX Configs, Templates, Shard Indexes & Ollama Modelfiles ---
 
 _PY_DANGEROUS_RE = re.compile(
+    r"from\s+subprocess\s+import\s+(?:Popen|run|call|check_call|check_output|\*)|"
     r"from\s+os\s+import\s+(?:system|popen)|"
     r"\b(?:os\.system|subprocess\.(?:Popen|run|call|check_output)|eval\(|exec\(|"
     r"urllib\.request\.urlopen|requests\.(?:get|post)|socket\.socket|ctypes\.CDLL|"
@@ -5089,7 +5165,7 @@ def scan_hf_config_or_template(
         "regeln": [],
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     unclear_reason: Optional[str] = None
 
     if progress_cb:
@@ -5307,7 +5383,7 @@ def scan_archive_safe(
         "regeln": [],
     }
     findings: List[RuleFinding] = []
-    coverage: Dict[str, str] = {}
+    coverage = Coverage()
     head = reader.read_at(0, 16)
     if progress_cb:
         progress_cb(L("Inspecting archive without extracting", "Archiv-Inhalt prüfen (ohne Entpacken)"))
@@ -5328,49 +5404,7 @@ def scan_archive_safe(
                     reader.seek(0)
                     return scan_keras_zip(reader, label, mode=mode, progress_cb=progress_cb)
 
-                decompressed = 0
-                inspected_members = 0
-                for zi in infos[:MAX_ARCHIVE_MEMBERS]:
-                    zn = zi.filename
-                    ln = zn.lower()
-                    if ".." in zn.replace("\\", "/").split("/") or zn.startswith(("/", "\\")):
-                        findings.append(RuleFinding(
-                            id="REF-001", titel=L("Zip-Slip path in archive", "Zip-Slip-Pfad im Archiv"),
-                            kategorie="archiv", schweregrad="AUFFÄLLIG", score=75, konfidenz="hoch",
-                            region=zn, beleg=escape_terminal(zn, 100),
-                            bedeutung=L("Archive entry tries to write outside the extraction folder.", "Archivpfad versucht, beim Entpacken außerhalb des Zielordners zu schreiben."),
-                            aktion=L("Do not extract this archive.", "Archiv nicht entpacken."),
-                        ))
-                    if zi.flag_bits & 1:
-                        coverage[zn] = "verschlüsselt"
-                    if zi.flag_bits & 0x1 or zi.is_dir():
-                        continue
-                    if ln.endswith((".pt", ".pkl", ".pickle", ".jinja")) or os.path.basename(ln) in ("tokenizer_config.json", "chat_template.json", "modelfile"):
-                        if zi.file_size <= MAX_ARCHIVE_MEMBER_BYTES and (decompressed + zi.file_size) <= MAX_ARCHIVE_TOTAL_BYTES:
-                            mdata = _zip_member(zf, zi, MAX_ARCHIVE_TOTAL_BYTES - decompressed)
-                            decompressed += len(mdata)
-                            inspected_members += 1
-                            if ln.endswith(".pt") and mdata.startswith(b"PK"):
-                                with _open_zip(io.BytesIO(mdata)) as nested:
-                                    for member in nested.infolist()[:MAX_ARCHIVE_MEMBERS]:
-                                        if not member.filename.lower().endswith((".pkl", ".pickle")):
-                                            continue
-                                        if member.file_size > MAX_ARCHIVE_MEMBER_BYTES or decompressed + member.file_size > MAX_ARCHIVE_TOTAL_BYTES or member.flag_bits & 1:
-                                            coverage[zn] = "unvollständig (Budget)"
-                                            continue
-                                        inner = _zip_member(nested, member, MAX_ARCHIVE_TOTAL_BYTES - decompressed)
-                                        decompressed += len(inner)
-                                        pf, coverage[f"{zn}:{member.filename}"], _ = analyze_pickle_bytes(inner, region=zn)
-                                        findings.extend(pf)
-                            elif ln.endswith((".pt", ".pkl", ".pickle")):
-                                pf, coverage[zn], _ = analyze_pickle_bytes(mdata, region=f"zip:{zn}")
-                                findings.extend(pf)
-                            else:
-                                tf, _, _, _, _ = analyze_template_text(mdata.decode("utf-8", errors="replace"), f"zip:{zn}")
-                                findings.extend(tf)
-                        else:
-                            coverage[zn] = "unvollständig (Budget)"
-                coverage["zip_mitglieder"] = f"vollständig ({inspected_members} relevante Mitglieder)"
+                _ArchiveScan(coverage, findings).zip(zf)
         except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
             coverage["zip"] = "fehlerhaft"
             return _finalize_artifact_result(res, findings, coverage, unclear_reason=L(f"Corrupt ZIP archive: {exc}", f"Beschädigtes ZIP: {exc}"))
@@ -5379,44 +5413,7 @@ def scan_archive_safe(
         try:
             reader.seek(0)
             with tarfile.open(fileobj=_ArchiveView(reader), mode="r:*") as tf:
-                decompressed = 0
-                count = 0
-                for member in tf:
-                    count += 1
-                    if count > MAX_ARCHIVE_MEMBERS:
-                        coverage["tar_mitglieder"] = "unvollständig (Mitglieder-Limit)"
-                        break
-                    mn = member.name
-                    if ".." in mn.replace("\\", "/").split("/") or mn.startswith(("/", "\\")):
-                        findings.append(RuleFinding(
-                            id="REF-001", titel=L("Path traversal in TAR archive", "Pfadausbruch im TAR-Archiv"),
-                            kategorie="archiv", schweregrad="AUFFÄLLIG", score=75, konfidenz="hoch",
-                            region=mn, beleg=escape_terminal(mn, 100),
-                            bedeutung=L("TAR entry contains relative or absolute path traversal.", "TAR-Mitglied enthält relativen oder absoluten Pfadausbruch."),
-                            aktion=L("Do not extract this archive.", "Archiv nicht entpacken."),
-                        ))
-                    if not member.isfile():
-                        continue
-                    ln = mn.lower()
-                    if ln.endswith((".pkl", ".pickle", ".jinja")) or os.path.basename(ln) in ("tokenizer_config.json", "chat_template.json", "modelfile"):
-                        if member.size <= MAX_ARCHIVE_MEMBER_BYTES and (decompressed + member.size) <= MAX_ARCHIVE_TOTAL_BYTES:
-                            ef = tf.extractfile(member)
-                            if ef is not None:
-                                mdata = ef.read(member.size + 1)
-                                if len(mdata) != member.size:
-                                    raise tarfile.ReadError(L("Member size mismatch", "Eintragsgröße stimmt nicht"))
-                                decompressed += len(mdata)
-                                if ln.endswith((".pkl", ".pickle")):
-                                    pf, coverage[mn], _ = analyze_pickle_bytes(mdata, region=f"tar:{mn}")
-                                    findings.extend(pf)
-                                else:
-                                    tfs, _, _, _, _ = analyze_template_text(mdata.decode("utf-8", errors="replace"), f"tar:{mn}")
-                                    findings.extend(tfs)
-                            else:
-                                coverage[mn] = "unvollständig (TAR)"
-                        else:
-                            coverage[mn] = "unvollständig (Budget)"
-                coverage.setdefault("tar_mitglieder", "vollständig")
+                _ArchiveScan(coverage, findings).tar(tf)
         except (tarfile.TarError, OSError) as exc:
             coverage["tar"] = "fehlerhaft"
             return _finalize_artifact_result(res, findings, coverage, unclear_reason=L(f"Unreadable TAR archive: {exc}", f"TAR nicht lesbar: {exc}"))
@@ -7374,6 +7371,13 @@ class TerminalUI:
         total_alerts = alert_files + alert_ollama + alert_host
 
         cov_parts = []
+        incomplete = _incomplete_files(results) + sum(h.status == "FEHLER" for h in host_checks)
+        if not results and not ollama_tpls:
+            cov_parts.append(L("no files checked", "keine Dateien geprüft"))
+        if incomplete:
+            cov_parts.append(L(f"{incomplete} incomplete", f"{incomplete} unvollständig"))
+        if interrupted or exit_code == 2:
+            cov_parts.append(L("scan incomplete", "Prüfung unvollständig"))
         samples = sum(any(str(v).startswith("Stichprobe") for v in r.get("abdeckung", {}).values()) for r in results)
         missing_layers = sum(bool(o.get("unvollstaendig")) for o in ollama_tpls)
         if missing_layers:
@@ -7401,7 +7405,7 @@ class TerminalUI:
                 f"ACHTUNG: {total_alerts} auffällige/kritische Befunde oben in den Befundkarten prüfen! Betroffene Modelle NICHT starten.",
             )
             bcode = "31;1"
-        elif exit_code == 2 or missing_layers or disc_stats.skipped_permission or disc_stats.skipped_cloud or sev_counts.get("UNKLAR", 0) or sev_counts.get("FEHLER", 0):
+        elif exit_code == 2 or incomplete or (not results and not ollama_tpls) or missing_layers or disc_stats.skipped_permission or disc_stats.skipped_cloud or sev_counts.get("UNKLAR", 0) or sev_counts.get("FEHLER", 0):
             next_step = L(
                 "Scan incomplete. Check skipped targets and unreadable files before using them.",
                 "Prüfung unvollständig. Ausgelassene Ziele und nicht lesbare Dateien vor der Verwendung prüfen.",
@@ -7501,12 +7505,17 @@ def _missing_target(paths: Sequence[str], results: Sequence[Dict[str, Any]], lay
     return False
 
 
+def _incomplete_files(results: Sequence[Dict[str, Any]]) -> int:
+    return sum(r.get("schweregrad", r.get("status")) in ("UNKLAR", "FEHLER")
+               or _partial(r.get("abdeckung", {})) for r in results)
+
+
 def _scan_failed(results: Sequence[Dict[str, Any]], layers: Sequence[Dict[str, Any]], explicit: bool,
                  strict: bool, stats: DiscoveryStats, host: Sequence[HostCheckResult] = ()) -> bool:
     if explicit and not any(not o.get("unvollstaendig") for o in layers) and not any(r.get("status") != "FEHLER" for r in results):
         return True
     return strict and bool(any(h.status == "FEHLER" for h in host) or stats.skipped_permission or stats.skipped_cloud or
-                           any(r.get("status") in ("UNKLAR", "FEHLER") for r in results)
+                           _incomplete_files(results)
                            or any(o.get("unvollstaendig") for o in layers))
 
 
@@ -7858,8 +7867,8 @@ def render_html_report(data: Dict[str, Any]) -> str:
     stat_d = data.get("statistik", {})
     host_d = data.get("system_pruefungen", [])
 
-    incomplete = sevs["UNKLAR"] + sevs["FEHLER"] + sum(h["status"] == "FEHLER" for h in host_d)
-    partial = (incomplete or stat_d.get("uebersprungen_rechte") or stat_d.get("uebersprungen_cloud")
+    incomplete = _incomplete_files(results) + sum(h["status"] == "FEHLER" for h in host_d)
+    partial = (not results or incomplete or stat_d.get("uebersprungen_rechte") or stat_d.get("uebersprungen_cloud")
                or stat_d.get("abgebrochen") or stat_d.get("exitcode") == 2
                or any(o.get("unvollstaendig") for o in data.get("ollama_vorlagen", [])))
     headline = ""
@@ -9208,7 +9217,7 @@ class GGUFCheckTUI:
                             if not self.scan_interrupted
                             else L("Scan cancelled - partial results ready.", "Scan abgebrochen - Teilergebnisse bereit.")
                         )
-                        if self.exit_code == 2:
+                        if self.exit_code == 2 or _incomplete_files(self.results) or not (self.results or self.ollama_tpls):
                             msg = L("Scan incomplete. Review the results.", "Prüfung unvollständig. Bitte Ergebnisse prüfen.")
                         self.set_toast(msg, 4.5)
                 self.screen = "results"
@@ -10224,6 +10233,9 @@ class GGUFCheckTUI:
                              f"Schritt 4: Treffer in Ollama {ol}, System {host} · unvollständig {errors}"))
             f_pills[1] = ("alerts", L(f"File alerts ({alerts_n})", f"Dateitreffer ({alerts_n})"))
         stats = self.disc_stats
+        pending = _incomplete_files(self.results)
+        if pending or not (self.results or self.ollama_tpls):
+            notices.append(L("Scan incomplete. Review unchecked files and targets.", "Prüfung unvollständig. Dateien und Ziele prüfen."))
         if self.exit_code == 2 or stats.skipped_permission or stats.skipped_cloud or (not self.results and stats.skipped_special):
             notices.append(L(f"Exit {self.exit_code} · No access {stats.skipped_permission} · Cloud {stats.skipped_cloud} · Special {stats.skipped_special}",
                              f"Exit {self.exit_code} · Kein Zugriff {stats.skipped_permission} · Cloud {stats.skipped_cloud} · Sonstige {stats.skipped_special}"))
