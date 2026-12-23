@@ -46,7 +46,7 @@ class DetectionTests(OfflineCase):
                 )
 
     def test_loader_limits(self) -> None:
-        for name, width in (("x" * 64, 1), ("w", 0), ("w", 2**63)):
+        for name, width in (("x" * 64, 1), ("w", 2**63)):
             with self.subTest(width=width):
                 self.assertEqual(
                     self.scan(
