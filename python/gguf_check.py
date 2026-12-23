@@ -6846,7 +6846,7 @@ def discover_candidates(
 
         # Decide whether to probe/admit this file
         want_probe = False
-        named_modelfile = low.startswith("modelfile.")
+        named_modelfile = low.startswith("modelfile.") and ext not in (".ts", ".tsx", ".js", ".go", ".py", ".rs", ".md")
 
         if ext in MODEL_EXTENSIONS or ext in (".dill", ".strata", ".modelfile", ".jinja2") or low in MODEL_CONFIG_NAMES or named_modelfile or low.endswith(MODEL_INDEX_SUFFIXES):
             want_probe = True

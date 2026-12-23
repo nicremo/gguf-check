@@ -235,6 +235,7 @@ class Targets(OfflineCase):
 
     def test_unrelated_build_files(self) -> None:
         self.write("app.dill", b"\x90\xab\xcd\xef" + bytes(64))
+        self.write("modelFile.ts", b"export const modelFile = 1;")
         self.write("setup.7z", b"7z\xbc\xaf\x27\x1c" + bytes(64))
         self.write("model.dill", pickle.dumps([1], 2) + b"\0" * 32)
 
