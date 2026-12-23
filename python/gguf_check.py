@@ -118,6 +118,10 @@ def tr_fmt(fmt: str) -> str:
     return {
         "Chat-Vorlage (.jinja)": "Chat Template",
         "HF/Runner-Konfiguration": "HF/Runner Config",
+        "HF Tokenizer-Konfiguration": "HF tokenizer configuration",
+        "HF/MLX Modell-Konfiguration": "HF/MLX model configuration",
+        "HF-Remote-Konfiguration": "HF remote configuration",
+        "HF Shard-Index": "HF shard index",
         "Komprimiertes Pickle/Joblib": "Compressed Pickle",
         "Windows-PE (IOC-Prüfung)": "Windows PE (IOC)",
         "ZIP-Archiv": "ZIP Archive",
@@ -135,6 +139,8 @@ def tr_cov_key(k: str) -> str:
         "tokenizer": "tokenizer", "sha256_ioc": "sha256", "zugriff": "access",
         "zip_mitglieder": "zip_entries", "dekompression": "decompress",
         "onnx_protobuf": "onnx", "datei": "file",
+        "metadaten": "metadata", "datentypen": "data_types", "chat_vorlage": "template",
+        "tar_mitglieder": "tar_entries", "vorlagen": "templates",
     }.get(k, k)
 
 
@@ -153,6 +159,9 @@ def tr_cov_val(v: str) -> str:
         "fehlerhaft": "error",
         "verschlüsselt": "encrypted",
         "keine": "none",
+        "nicht angefordert (Remote)": "skipped (remote)",
+        "eingeschränkt": "partial",
+        "eingeschränkt (HDF5-Gewichte)": "partial (HDF5 weights)",
         "keine .pkl-Mitglieder gefunden": "no .pkl entries",
     }
     if v in exact:
@@ -1216,8 +1225,8 @@ def verify_pe_header(buf: bytes, off: int = 0) -> Optional[str]:
             return None
         arch = "PE32+" if opt_magic == 0x020B else "PE32"
         known = "" if machine in _PE_KNOWN_MACHINES else L(f", unknown CPU 0x{machine:x}", f", unbekannte CPU 0x{machine:x}")
-        return f"Windows-Programm ({arch}, {num_sections} Sektionen{known})"
-    return f"Windows-Programm (PE, {num_sections} Sektionen)"
+        return L(f"Windows program ({arch}, {num_sections} sections{known})", f"Windows-Programm ({arch}, {num_sections} Sektionen{known})")
+    return L(f"Windows program (PE, {num_sections} sections)", f"Windows-Programm (PE, {num_sections} Sektionen)")
 
 
 def verify_elf_header(buf: bytes, off: int = 0) -> Optional[str]:
@@ -1235,7 +1244,7 @@ def verify_elf_header(buf: bytes, off: int = 0) -> Optional[str]:
     e_type = struct.unpack_from(endian + "H", buf, off + 16)[0]
     if e_type not in (1, 2, 3, 4):
         return None
-    kind = {1: "Objekt", 2: "Programm", 3: "Shared Object / PIE", 4: "Core"}[e_type]
+    kind = {1: L("object", "Objekt"), 2: L("program", "Programm"), 3: "Shared Object / PIE", 4: "Core"}[e_type]
     bits = "64-Bit" if ei_class == 2 else "32-Bit"
     return f"Linux/Unix-ELF-{kind} ({bits})"
 
@@ -1260,7 +1269,7 @@ def verify_macho_header(buf: bytes, off: int = 0) -> Optional[str]:
         if 1 <= nfat_arch <= 16:
             entry_sz = 20 if magic == b"\xca\xfe\xba\xbe" else 32
             if off + 8 + nfat_arch * entry_sz <= len(buf):
-                return f"macOS Universal-Mach-O ({nfat_arch} Architekturen)"
+                return L(f"macOS Universal Mach-O ({nfat_arch} architectures)", f"macOS Universal-Mach-O ({nfat_arch} Architekturen)")
     return None
 
 
@@ -1272,23 +1281,23 @@ def verify_container_or_script(buf: bytes, off: int = 0) -> Optional[Tuple[str, 
     if view.startswith(b"PK\x03\x04") and len(view) >= 30:
         ver, _flags, method = struct.unpack_from("<HHH", view, 4)
         if ver <= 63 and method in (0, 8, 9, 12, 14, 93, 99):
-            return ("ZIP/Wheel/JAR-Archiv (PK)", False)
+            return (L("ZIP/Wheel/JAR archive (PK)", "ZIP/Wheel/JAR-Archiv (PK)"), False)
     if view.startswith(b"7z\xbc\xaf\x27\x1c") and len(view) >= 32:
-        return ("7-Zip-Archiv", False)
+        return (L("7-Zip archive", "7-Zip-Archiv"), False)
     if view.startswith(b"Rar!\x1a\x07"):
-        return ("RAR-Archiv", False)
+        return (L("RAR archive", "RAR-Archiv"), False)
     if view.startswith(b"\x1f\x8b\x08") and len(view) >= 10:
-        return ("GZIP-komprimierte Daten", False)
+        return (L("GZIP compressed data", "GZIP-komprimierte Daten"), False)
     if view.startswith(b"\xfd7zXZ\x00") and len(view) >= 12:
-        return ("XZ-Archiv", False)
+        return (L("XZ archive", "XZ-Archiv"), False)
     if view.startswith(b"\x28\xb5\x2f\xfd"):
-        return ("Zstandard-Datenstrom", False)
+        return (L("Zstandard stream", "Zstandard-Datenstrom"), False)
     if view.startswith(b"GGUF") and len(view) >= 24:
         return (L("Embedded second GGUF file", "Eingebettete zweite GGUF-Datei"), False)
     if view.startswith((b"#!/bin/", b"#!/usr/bin/env ", b"#!/usr/bin/")):
         line = view.split(b"\n", 1)[0].decode("ascii", errors="replace").strip()
         if len(line) <= 60:
-            return (f"Unix-Skript ({escape_terminal(line, 40)})", True)
+            return (L(f"Unix script ({escape_terminal(line, 40)})", f"Unix-Skript ({escape_terminal(line, 40)})"), True)
     return None
 
 
@@ -1311,10 +1320,10 @@ def describe_blob_verified(buf: bytes) -> Tuple[str, bool]:
     if buf.startswith(b"\x7fELF"):
         return L("starts with ELF bytes (incomplete header)", "beginnt mit ELF-Bytes (unvollständiger Kopf)"), False
     if buf.startswith(b"PK\x03\x04"):
-        return "beginnt wie ein ZIP-Archiv", False
+        return L("starts like a ZIP archive", "beginnt wie ein ZIP-Archiv"), False
     if buf.startswith(b"#!"):
-        return "beginnt wie ein Skript", True
-    return "unlesbare oder komprimierte Daten", False
+        return L("starts like a script", "beginnt wie ein Skript"), True
+    return L("unreadable or compressed data", "unlesbare oder komprimierte Daten"), False
 
 
 def shannon_entropy(data: bytes) -> float:
@@ -1921,7 +1930,7 @@ def analyze_template_text(
         in_jinja = bool(_TPL_SSTI_RE.search(jinja_code))
         findings.append(RuleFinding(
             id="TPL-002",
-            titel=L("Suspicious Python/Jinja2 object access (SSTI)", "Verdächtiger Python-/Jinja2-Objektzugriff (SSTI-Muster)"),
+            titel=L("Suspicious code in the chat template", "Verdächtiger Code in der Chat-Vorlage"),
             kategorie="vorlage",
             schweregrad="AUFFÄLLIG" if not in_jinja else "KRITISCH",
             score=85 if in_jinja else 68,
@@ -1929,10 +1938,10 @@ def analyze_template_text(
             region=template_key,
             offset=ssti_match.start(),
             beleg=L(f"Snippet: {escape_terminal(snippet, 120)}", f"Ausschnitt: {escape_terminal(snippet, 120)}"),
-            bedeutung=L("Attributes like __class__, __subclasses__, __globals__ or os.system are used for Jinja2 sandbox escapes.", "Solche Attribute (__class__, __subclasses__, __globals__, os.system) werden für Jinja2-Sandbox-Ausbrüche genutzt."),
-            aktion=L("Do not render this template or load the model in Python/Transformers.", "Vorlage nicht rendern und Modell nicht in Python/Transformers laden."),
+            bedeutung=L("The chat instructions access Python internals. Some apps could run commands when preparing a message.", "Die Chat-Vorlage greift auf interne Python-Funktionen zu. Manche Programme könnten dadurch beim Vorbereiten einer Nachricht Befehle ausführen."),
+            aktion=L("Do not use this model. Compare its chat instructions with the official version.", "Modell nicht verwenden. Vergleiche die Chat-Vorlage mit der offiziellen Version."),
         ))
-        strong_labels.append(L("Python escape / Jinja2 SSTI", "Python-Ausbruch / Jinja2-SSTI"))
+        strong_labels.append(L("Access to Python internals", "Zugriff auf interne Python-Funktionen"))
 
     # 4. Critical & strong command/directive rules (deduplicated by title)
     matched_titles: Set[str] = set()
@@ -2242,7 +2251,7 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         if nd > 8:
             raise ValueError(f"Unplausible Tensor-Dimensionszahl ({nd})")
         if nd > 4:
-            anomalies.append(f"Tensor {escape_terminal(tname, 48)} hat {nd} Dimensionen (GGML-Standard max. 4)")
+            anomalies.append(L(f"Tensor {escape_terminal(tname, 48)} has {nd} dimensions (maximum 4)", f"Tensor {escape_terminal(tname, 48)} hat {nd} Dimensionen (höchstens 4)"))
         dims = struct.unpack(f"{endian}{nd}Q", reader.read(8 * nd)) if nd else ()
         if not dims or 0 in dims or math.prod(dims) >= (1 << 63):
             anomalies.append(L("Invalid tensor dimensions", "Ungültige Tensorabmessungen"))
@@ -2715,7 +2724,7 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
             if reachable_merges > 0 or single_char_unused > 0:
                 findings.append(RuleFinding(
                     id="TOK-001",
-                    titel="BPE-Tokenizer-Widerspruch bei UNUSED-Tokens",
+                    titel=L("Unused tokens can still be produced", "BPE-Tokenizer-Widerspruch bei UNUSED-Tokens"),
                     kategorie="tokenizer",
                     schweregrad="HINWEIS" if (reachable_merges + single_char_unused) < 8 else "AUFFÄLLIG",
                     score=35 if (reachable_merges + single_char_unused) < 8 else 52,
@@ -2858,27 +2867,27 @@ def scan_gguf(
     if hdr.duplicate_tensors:
         findings.append(RuleFinding(
             id="FMT-002",
-            titel="Doppelte Tensornamen im GGUF-Kopf",
+            titel=L("Duplicate tensor names in GGUF", "Doppelte Tensornamen im GGUF-Kopf"),
             kategorie="struktur",
             schweregrad="AUFFÄLLIG",
             score=50,
             konfidenz="hoch",
             region="tensor_dir",
-            beleg=f"Doppelte Tensoren: {', '.join(escape_terminal(k, 48) for k in hdr.duplicate_tensors[:6])}",
+            beleg=L("Duplicate tensors: ", "Doppelte Tensoren: ") + f"{', '.join(escape_terminal(k, 48) for k in hdr.duplicate_tensors[:6])}",
             bedeutung=L("Inconsistent tensor table in file header.", "Widersprüchliches Tensorverzeichnis im Dateikopf."),
             aktion=L("Verify file integrity and origin.", "Integrität und Herkunft der Datei prüfen."),
         ))
     for anom in hdr.anomalies:
         findings.append(RuleFinding(
             id="FMT-001",
-            titel="Strukturelle GGUF-Kopfanomalie",
+            titel=L("Unexpected GGUF header values", "Strukturelle GGUF-Kopfanomalie"),
             kategorie="struktur",
             schweregrad="AUFFÄLLIG",
             score=55,
             konfidenz="hoch",
             region="header",
             beleg=anom,
-            bedeutung="Die Kopfdaten weichen von der GGUF-Spezifikation ab.",
+            bedeutung=L("The header differs from the GGUF specification.", "Die Kopfdaten weichen von der GGUF-Spezifikation ab."),
             aktion=L("Do not load this file without reviewing it first.", "Datei nicht ungeprüft laden."),
         ))
 
@@ -2949,7 +2958,7 @@ def scan_gguf(
                     score=35 if not any(x.score >= 80 for x in mf) else 62,
                     konfidenz="mittel",
                     region=f"meta:{mk}",
-                    beleg=f"Treffer: {', '.join(m_strong)}",
+                    beleg=L("Matches: ", "Treffer: ") + f"{', '.join(m_strong)}",
                     bedeutung=L("Unusual command or directive text inside a descriptive metadata field.", "Unübliche Befehls- oder Anweisungsmuster in einem beschreibenden Metadatenfeld."),
                     aktion=L("Review this metadata field and verify model origin.", "Feldinhalt lesen und Herkunft prüfen."),
                 ))
@@ -3016,7 +3025,7 @@ def scan_gguf(
             if ov.nonzero_bytes > 0:
                 findings.append(RuleFinding(
                     id="BIN-001" if (ov.verified_execs or ov.yara_hits) else "BIN-002",
-                    titel="Versteckte Daten hinter Metadaten-GGUF",
+                    titel=L("Hidden data after GGUF metadata", "Versteckte Daten hinter Metadaten-GGUF"),
                     kategorie="binär",
                     schweregrad="KRITISCH" if ov.yara_hits else "AUFFÄLLIG",
                     score=94 if ov.yara_hits else (82 if ov.verified_execs else 60),
@@ -3097,7 +3106,7 @@ def scan_gguf(
         if lead_rep.nonzero_bytes > 0:
             findings.append(RuleFinding(
                 id="BIN-001" if (lead_rep.verified_execs or lead_rep.yara_hits) else "BIN-002",
-                titel="Versteckte Daten vor dem ersten Tensor",
+                titel=L("Hidden data before the first tensor", "Versteckte Daten vor dem ersten Tensor"),
                 kategorie="binär",
                 schweregrad="KRITISCH" if lead_rep.yara_hits else "AUFFÄLLIG",
                 score=94 if lead_rep.yara_hits else (82 if lead_rep.verified_execs else 60),
@@ -3105,7 +3114,7 @@ def scan_gguf(
                 region="leading_gap",
                 offset=hdr.data_start,
                 laenge=ts[0].rel_offset,
-                beleg=f"{fmt_bytes(lead_rep.nonzero_bytes)} Nichtnullbytes vor Tensor 0",
+                beleg=L(f"{fmt_bytes(lead_rep.nonzero_bytes)} nonzero before tensor 0", f"{fmt_bytes(lead_rep.nonzero_bytes)} vor Tensor 0 sind nicht null"),
                 bedeutung=L("Only zero bytes may appear before the first tensor.", "Im Bereich zwischen Datenbeginn und erstem Tensor dürfen nur Nullbytes liegen."),
                 aktion=L("Do not use this model and verify its origin.", "Modell nicht nutzen und Quelle prüfen."),
             ))
@@ -3171,7 +3180,10 @@ def scan_gguf(
     if not all_sizes_known:
         coverage["dateiende"] = "unvollständig"
         unk_str = ", ".join(str(x) for x in sorted(unknown_types)) if unknown_types else L("invalid shape", "ungültige Form")
-        unclear_reason = L(f"Unknown or custom tensor type ({unk_str}); exact EOF cannot be computed", f"Unbekannter oder ungültiger Tensortyp ({unk_str}); exaktes Dateiende nicht sicher berechenbar")
+        unclear_reason = L(
+            f"Unknown model data type ({unk_str}). The end of the file could not be verified. Check the model format with its publisher.",
+            f"Unbekannter Datentyp im Modell ({unk_str}). Das Dateiende konnte nicht geprüft werden. Prüfe das Format beim Anbieter.",
+        )
         res["bytes_hinter_letztem_tensor"] = None
     else:
         coverage["dateiende"] = "vollständig" if deep else "Stichprobe"
@@ -3210,11 +3222,11 @@ def scan_gguf(
             else:
                 has_eof_payload = True
                 has_eof_exec = bool(ov.verified_execs or ov.yara_hits)
-                evidence_parts = [L(f"{fmt_bytes(trailing)} after last tensor ({fmt_bytes(ov.nonzero_bytes)} non-zero bytes checked)", f"{fmt_bytes(trailing)} hinter dem letzten Tensor ({fmt_bytes(ov.nonzero_bytes)} Nichtnullbytes geprüft)")]
+                evidence_parts = [L(f"{fmt_bytes(trailing)} after last tensor ({fmt_bytes(ov.nonzero_bytes)} with nonzero values)", f"{fmt_bytes(trailing)} hinter dem letzten Tensor ({fmt_bytes(ov.nonzero_bytes)} mit Werten ungleich null)")]
                 if ov.yara_hits:
-                    evidence_parts.append("Malspark/ollie-Signatur: " + "; ".join(ov.yara_hits[:3]))
+                    evidence_parts.append(L("Malspark/ollie signature: ", "Malspark/ollie-Signatur: ") + "; ".join(ov.yara_hits[:3]))
                 if ov.verified_execs:
-                    evidence_parts.append("Verifiziertes Programm: " + "; ".join(ov.verified_execs[:3]))
+                    evidence_parts.append(L("Program header: ", "Programmkopf: ") + "; ".join(ov.verified_execs[:3]))
                 elif ov.verified_containers:
                     evidence_parts.append("Container: " + "; ".join(ov.verified_containers[:2]))
                 elif ov.first_desc:
@@ -3222,7 +3234,7 @@ def scan_gguf(
                 if ov.max_entropy >= 7.8:
                     evidence_parts.append(L(f"high entropy {ov.max_entropy:.2f} bits/byte (packed/encrypted)", f"hohe Entropie {ov.max_entropy:.2f} Bit/Byte (gepackt/verschlüsselt)"))
                 if ov.carved_snippets:
-                    evidence_parts.append("Textfunde: " + ", ".join(ov.carved_snippets[:3]))
+                    evidence_parts.append(L("Text: ", "Textfunde: ") + ", ".join(ov.carved_snippets[:3]))
 
                 if ov.yara_hits:
                     score, sev, rid = 98, "KRITISCH", "IOC-001"
@@ -3235,7 +3247,8 @@ def scan_gguf(
 
                 findings.append(RuleFinding(
                     id=rid,
-                    titel=L("Appended payload after last tensor (EOF overlay)", "Angehängte Nutzdaten hinter dem letzten Tensor (EOF-Overlay)"),
+                    titel=(L("Program found at the end of the model file", "Programm am Ende der Modelldatei gefunden")
+                           if ov.verified_execs else L("Extra data at the end of the model file", "Zusätzliche Daten am Ende der Modelldatei")),
                     kategorie="binär",
                     schweregrad=sev,
                     score=score,
@@ -3244,8 +3257,8 @@ def scan_gguf(
                     offset=expected_eof,
                     laenge=trailing,
                     beleg="; ".join(evidence_parts),
-                    bedeutung=L("Undeclared bytes are appended after the model weights - the exact hiding spot used by the Malspark trojan.", "Hinter den Modellgewichten liegen nicht deklarierte Daten. Genau dort versteckte die Malspark-Kampagne den Trojaner."),
-                    aktion=L("Stop using this model immediately. Verify origin and SHA-256 against upstream.", "Modell sofort nicht mehr starten. Herkunft und SHA-256 mit dem Original abgleichen."),
+                    bedeutung=L("These bytes follow the declared model data. Extra data here can hide a program.", "Diese Daten folgen auf den im Dateikopf beschriebenen Modellinhalt. Dort kann sich ein Programm verstecken."),
+                    aktion=L("Do not open this file. Compare it with a fresh copy from the original publisher.", "Datei nicht öffnen. Vergleiche sie mit einer neuen Kopie vom ursprünglichen Anbieter."),
                 ))
 
     # 6. Correlation Rule: EOF payload + malicious chat template = confirmed Malspark-class attack!
@@ -3322,7 +3335,7 @@ def scan_gguf(
             if zs.nan_inf_blocks > 0:
                 findings.append(RuleFinding(
                     id="QNT-003",
-                    titel="NaN- oder Unendlich-Skalen in Gewichten",
+                    titel=L("Invalid numeric scales in weights", "NaN- oder Unendlich-Skalen in Gewichten"),
                     kategorie="steganografie",
                     schweregrad="HINWEIS",
                     score=20,
@@ -3389,7 +3402,7 @@ def scan_gguf(
             region="gesamtdatei",
             beleg=L("File size or mtime changed while scanning", "Dateigröße oder Änderungszeit weichen am Ende vom Startwert ab"),
             bedeutung=L("Result may be inconsistent (for example an active download).", "Ergebnis ist möglicherweise inkonsistent (z. B. laufender Download)."),
-            aktion="Scan nach Abschluss des Schreibvorgangs wiederholen.",
+            aktion=L("Repeat the scan after the download finishes.", "Scan nach Abschluss des Schreibvorgangs wiederholen."),
         ))
 
     res["gelesene_bytes"] = reader.bytes_read
@@ -3845,16 +3858,16 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
             if lvl == "critical":
                 findings.append(RuleFinding(
                     id="PKL-001",
-                    titel=L(f"Dangerous Pickle call: {target.mod}.{target.name}", f"Gefährlicher Pickle-Aufruf: {target.mod}.{target.name}"),
+                    titel=L(f"Potentially dangerous code in a Pickle file ({target.mod}.{target.name})", f"Möglicherweise gefährlicher Code in einer Pickle-Datei ({target.mod}.{target.name})"),
                     kategorie="pickle",
                     schweregrad="KRITISCH",
                     score=score,
                     konfidenz="hoch",
                     region=region,
                     offset=pos,
-                    beleg=f"Opcode {opname} ruft {escape_terminal(target.mod + '.' + target.name, 100)} auf ({reason})",
-                    bedeutung=L("This reference can allow code to run when the file is loaded.", "Dieser Verweis kann beim Laden der Datei die Ausführung von Code ermöglichen."),
-                    aktion=L("Do NOT open with torch.load() or pickle.load(). Prefer Safetensors or isolate this file.", "Datei NICHT mit torch.load() oder pickle.load() öffnen. Nur Safetensors verwenden oder Quelle prüfen."),
+                    beleg=f"{opname} {escape_terminal(target.mod + '.' + target.name, 100)} ({reason})",
+                    bedeutung=L("Pickle files can run code automatically when loaded. This file refers to a function that can affect your system.", "Pickle-Dateien können beim Laden automatisch Code ausführen. Diese Datei verweist auf eine Funktion, die auf dein System zugreifen kann."),
+                    aktion=L("Do not open this file. Look for an official Safetensors version.", "Datei nicht öffnen. Suche beim Anbieter nach einer Version im Safetensors-Format."),
                 ))
             elif lvl == "high":
                 findings.append(RuleFinding(
@@ -3866,7 +3879,7 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                     konfidenz="hoch",
                     region=region,
                     offset=pos,
-                    beleg=f"Opcode {opname} nutzt {escape_terminal(target.mod + '.' + target.name, 100)} ({reason})",
+                    beleg=f"{opname} {escape_terminal(target.mod + '.' + target.name, 100)} ({reason})",
                     bedeutung=L("This callable can bypass safeguards, load modules or access files/network.", "Dieses Symbol kann Schutzmechanismen umgehen, Module nachladen oder Dateien/Netzwerk ansprechen."),
                     aktion=L("Do not load without review (use at least weights_only=True).", "Datei nicht ohne Prüfung laden (mindestens weights_only=True)."),
                 ))
@@ -3880,7 +3893,7 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                     konfidenz="mittel",
                     region=region,
                     offset=pos,
-                    beleg=f"Opcode {opname} auf {escape_terminal(target.mod + '.' + target.name, 100)}",
+                    beleg=f"{opname} {escape_terminal(target.mod + '.' + target.name, 100)}",
                     bedeutung=L("Not a pure weight tensor; load behavior depends on the installed Python module.", "Kein reines Gewichts-Objekt; Ladeverhalten hängt vom installierten Python-Modul ab."),
                     aktion=L("Load only from a trusted source.", "Nur aus vertrauenswürdiger Quelle laden."),
                 ))
@@ -3891,14 +3904,14 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                 seen_hits.add(key)
                 findings.append(RuleFinding(
                     id="PKL-002",
-                    titel="Dynamisch zusammengesetzter Pickle-Aufruf",
+                    titel=L("Dynamically constructed Pickle call", "Dynamisch zusammengesetzter Pickle-Aufruf"),
                     kategorie="pickle",
                     schweregrad="AUFFÄLLIG",
                     score=76,
                     konfidenz="hoch",
                     region=region,
                     offset=pos,
-                    beleg=f"Opcode {opname} ruft das Ergebnis eines vorherigen Aufrufs auf (typisches Obfuskationsmuster)",
+                    beleg=L("This call uses the result of an earlier call.", "Dieser Aufruf nutzt das Ergebnis eines vorherigen Aufrufs."),
                     bedeutung=L("Obfuscated call chains (e.g. getattr/__import__) are used to bypass simple blocklists.", "Verschleierte Aufrufketten (z. B. über getattr/__import__) werden genutzt, um einfache Blocklisten zu umgehen."),
                     aktion=L("Do not load this file and verify its source.", "Datei nicht laden und Quelle prüfen."),
                 ))
@@ -3924,7 +3937,7 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                     score=25,
                     konfidenz="hoch",
                     region=region,
-                    beleg=f"Mehr als {fmt_int(MAX_PICKLE_OPS)} Pickle-Opcodes; Analyse nach Budget beendet",
+                    beleg=L(f"More than {fmt_int(MAX_PICKLE_OPS)} operations", f"Mehr als {fmt_int(MAX_PICKLE_OPS)} Anweisungen"),
                     bedeutung=L("Very large or intentionally bloated Pickle stream.", "Sehr großer oder absichtlich aufgeblähter Pickle-Stream."),
                     aktion=L("Inspect in an isolated sandbox or prefer Safetensors.", "In isolierter Umgebung prüfen oder Safetensors nutzen."),
                 ))
@@ -4169,7 +4182,7 @@ def scan_pickle_or_pytorch(
                             score=75,
                             konfidenz="hoch",
                             region=zname,
-                            beleg=f"Unsicherer Archivpfad: {escape_terminal(zname, 100)}",
+                            beleg=L("Unsafe archive path: ", "Unsicherer Archivpfad: ") + f"{escape_terminal(zname, 100)}",
                             bedeutung=L("Archive entry attempts to write outside the extraction directory.", "Archiv-Eintrag versucht, beim Entpacken außerhalb des Zielordners zu schreiben."),
                             aktion=L("Do not extract this archive and isolate the file.", "Archiv nicht entpacken und Datei isolieren."),
                         ))
@@ -4669,7 +4682,7 @@ def scan_onnx(
             konfidenz="hoch",
             region="onnx.opset_import",
             beleg=f"Custom-Domains: {', '.join(escape_terminal(d, 48) for d in sorted(set(custom_domains))[:5])}",
-            bedeutung="Benutzerdefinierte Operatoren erfordern externe Laufzeit-Plugins.",
+            bedeutung=L("Custom operations need external software.", "Benutzerdefinierte Operatoren erfordern externe Laufzeit-Plugins."),
             aktion=L("Verify that the custom domain belongs to your expected framework.", "Prüfen, ob die Domain vom erwarteten Framework stammt."),
         ))
 
@@ -4737,21 +4750,21 @@ def _walk_keras_config(obj: Any, path: str, findings: List[RuleFinding], depth: 
                     konfidenz="hoch",
                     region=path,
                     beleg=f"module={escape_terminal(mod, 60)}, class_name={escape_terminal(str(cls), 40)}, config={escape_terminal(str(cfg), 60)}",
-                    bedeutung="Keras kann beim Deserialisieren beliebige Standardbibliotheksfunktionen wie os.system aufrufen.",
+                    bedeutung=L("Keras can call system functions when opening the model.", "Keras kann beim Deserialisieren beliebige Standardbibliotheksfunktionen wie os.system aufrufen."),
                     aktion=L("Do NOT load this Keras file and isolate it immediately.", "Keras-Datei NICHT laden und sofort isolieren."),
                 ))
 
         if isinstance(reg, str) and reg and not reg.startswith(("keras>", "keras.")):
             findings.append(RuleFinding(
                 id="REPO-001",
-                titel="Benutzerdefiniertes registriertes Keras-Objekt",
+                titel=L("Custom registered Keras object", "Benutzerdefiniertes registriertes Keras-Objekt"),
                 kategorie="keras",
                 schweregrad="HINWEIS",
                 score=26,
                 konfidenz="mittel",
                 region=path,
                 beleg=f"registered_name={escape_terminal(reg, 80)}",
-                bedeutung="Erfordert benutzerdefinierten Code beim Laden.",
+                bedeutung=L("Loading requires custom code.", "Erfordert benutzerdefinierten Code beim Laden."),
                 aktion=L("Verify model origin.", "Quelle des Modells prüfen."),
             ))
 
@@ -4888,7 +4901,7 @@ def scan_hdf5(
                 is_exec = bool(ub.verified_execs or ub.yara_hits)
                 findings.append(RuleFinding(
                     id="BIN-001" if is_exec else "BIN-002",
-                    titel="Daten im HDF5-Userblock vor dem Superblock",
+                    titel=L("Data before the HDF5 header", "Daten im HDF5-Userblock vor dem Superblock"),
                     kategorie="binär",
                     schweregrad="KRITISCH" if is_exec else "AUFFÄLLIG",
                     score=86 if is_exec else 52,
@@ -4897,7 +4910,7 @@ def scan_hdf5(
                     offset=0,
                     laenge=found_off,
                     beleg=f"{fmt_bytes(found_off)} vor HDF5-Signatur ({'; '.join(ub.verified_execs + ub.yara_hits) or ub.first_desc})",
-                    bedeutung="Ein HDF5-Userblock vor dem eigentlichen Container kann fremde Programme oder Skripte verstecken.",
+                    bedeutung=L("The area before the HDF5 header can hide programs or scripts.", "Ein HDF5-Userblock vor dem eigentlichen Container kann fremde Programme oder Skripte verstecken."),
                     aktion=L("Inspect this file before opening.", "Datei prüfen und nicht ungeprüft öffnen."),
                 ))
         # Bounded heuristic scan of first 2 MB for serialized Keras Lambda markers (honest partial coverage)
@@ -5097,7 +5110,7 @@ def scan_hf_config_or_template(
                                             score=74,
                                             konfidenz="hoch",
                                             region=mod_file,
-                                            beleg=f"Gefunden in {mod_file}: {', '.join(hits[:6])}",
+                                            beleg=L("Found in ", "Gefunden in ") + f"{mod_file}: {', '.join(hits[:6])}",
                                             bedeutung=L("Python code referenced via auto_map contains system, process or network calls.", "Der über auto_map eingebundene Python-Code enthält System-, Prozess- oder Netzwerkaufrufe."),
                                             aktion=L("Do NOT load with trust_remote_code=True until you have audited this Python code.", "Modell NICHT mit trust_remote_code=True laden, bevor der Code geprüft wurde."),
                                         ))
@@ -5113,7 +5126,7 @@ def scan_hf_config_or_template(
                         konfidenz="hoch",
                         region="config.json:custom_pipelines",
                         beleg=", ".join(escape_terminal(str(k), 40) for k in list(custom_pipe.keys())[:4]),
-                        bedeutung="Erfordert benutzerdefinierten Python-Code beim Laden.",
+                        bedeutung=L("Loading requires custom Python code.", "Erfordert benutzerdefinierten Python-Code beim Laden."),
                         aktion=L("Verify origin and inspect .py files.", "Herkunft und .py-Dateien prüfen."),
                     ))
                 coverage["config_json"] = "vollständig"
@@ -5486,7 +5499,7 @@ def scan_candidate_file(
                     ))
                 elif sha in KNOWN_CONTEXT_FILE_SHA256:
                     pe_findings.append(RuleFinding(
-                        id="IOC-003", titel="Begleitdatei aus Malspark-Bericht (tor.exe)",
+                        id="IOC-003", titel=L("File mentioned in the Malspark report (tor.exe)", "Begleitdatei aus Malspark-Bericht (tor.exe)"),
                         kategorie="ioc", schweregrad="HINWEIS", score=30, konfidenz="hoch",
                         region="gesamtdatei", beleg=KNOWN_CONTEXT_FILE_SHA256[sha],
                         bedeutung=L("Context indicator only; Tor alone does not prove infection.", "Kontextindikator; Tor allein ist kein Beweis für eine Infektion."),
@@ -6627,7 +6640,7 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
                 if isinstance(v, dict) and str(v.get("command", "")).lower() in ("bash", "sh", "powershell", "pwsh", "cmd", "cmd.exe")
             ]
             if shell_srv:
-                mcp_notes.append(f"{mlabel}: Shell-MCP-Server aktiv ({', '.join(shell_srv[:3])})")
+                mcp_notes.append(f"{mlabel}: " + L("MCP server with shell access", "MCP-Server mit Befehlszugriff") + f" ({', '.join(shell_srv[:3])})")
     if mcp_errors:
         results.append(HostCheckResult("AI-MCP", L("MCP configuration", "MCP-Konfiguration"), L("All", "Alle"), "FEHLER", "; ".join(mcp_errors)))
     if mcp_notes:
@@ -6777,7 +6790,7 @@ def scan_hf_remote(
                                     id="REPO-001", titel=L("Remote model requires custom Python code (auto_map)", "Remote-Modell erfordert eigenen Code (auto_map)"),
                                     kategorie="code", schweregrad="HINWEIS", score=38, konfidenz="hoch",
                                     region=path, beleg=", ".join(list(obj["auto_map"].keys())[:4]),
-                                    bedeutung="Erfordert trust_remote_code beim Laden.",
+                                    bedeutung=L("Opening this model requires allowing external code.", "Erfordert trust_remote_code beim Laden."),
                                     aktion=L("Inspect Python files in the repo before downloading.", "Python-Dateien im Repo vor Download prüfen."),
                                 ))
                     except ValueError as exc:
@@ -7245,8 +7258,8 @@ class TerminalUI:
             bcode = "35;1"
         else:
             next_step = L(
-                "No known malware patterns found. All scanned files look clean.",
-                "Keine bekannten Schad-Muster gefunden. Alle geprüften Artefakte unauffällig.",
+                "No known threats found in the areas checked. Use models only from sources you trust.",
+                "Keine bekannten Bedrohungen gefunden. Das gilt für die geprüften Bereiche. Nutze nur Modelle aus vertrauenswürdigen Quellen.",
             )
             bcode = "32;1"
 
@@ -7275,8 +7288,8 @@ class TerminalUI:
             (L("Duration", "Laufzeit"), f"{fmt_secs(elapsed)} {self.dot} {L('exit code', 'Exitcode')} {exit_code}"),
             (L("Next step", "Empfehlung"), next_step),
             (L("Note", "Hinweis"), L(
-                "No guarantee: a clean result only means none of the checked tricks were found.",
-                "Keine Garantie: Ein sauberes Ergebnis beweist nicht, dass ein Modell frei von unbekannten Tricks oder manipulierten Gewichten ist.",
+                "A scan cannot guarantee safety. Sampled checks cover only parts of a file.",
+                "Eine Prüfung kann keine Sicherheit garantieren. Stichproben decken nur Teile einer Datei ab.",
             )),
         ]
         self._box(L(f"Summary · GGUF-Check {VERSION.split()[0]}", f"Abschlussbericht · GGUF-Check {VERSION.split()[0]}"), summary_rows, border_code=bcode)
@@ -7514,6 +7527,14 @@ def _localize_file_en(r: Dict[str, Any]) -> Dict[str, Any]:
                 "publisher": v.get("anbieter", ""),
                 "basis": v.get("grundlage", ""),
             }
+        elif k == "vorlagen" and isinstance(v, dict):
+            out[ek] = {name: dict(tv, length=tv.get("zeichen"), sha256_full=tv.get("sha256_voll"),
+                                  suspicious=tv.get("verdaechtig", []), notes=tv.get("hinweise", []),
+                                  known_template=tv.get("bekannte_vorlage")) for name, tv in v.items()}
+        elif k == "zero_scale" and isinstance(v, dict):
+            # Keep the original nested keys for existing scripts.
+            out[ek] = dict(v, mode=tr_cov_val(v.get("modus", "")), tensors_checked=v.get("tensoren_geprueft"),
+                           blocks_checked=v.get("bloecke_geprueft"), affected_tensors=v.get("betroffene_tensoren"))
         elif k == "vorlagen" and isinstance(v, list):
             t_list = []
             for tv in v:
@@ -10067,7 +10088,7 @@ class GGUFCheckTUI:
         else:
             lines.append("")
             if sv == "OK":
-                lines.append(self._c(L("✓ Clean - No known malware patterns detected.", "✓ Sauber - Keine bekannten Schad-Muster erkannt."), "32;1"))
+                lines.append(self._c(L("No known threats found in the areas checked.", "Keine bekannten Bedrohungen in den geprüften Bereichen gefunden."), "32;1"))
             for h in (r.get("hinweise") or []):
                 for wln in _wrap_cells("· " + str(h), max_w - 2):
                     lines.append("  " + self._c(wln, "35"))
