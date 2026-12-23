@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import bz2
 import hashlib
 import struct
+import zlib
+from unittest.mock import patch
 
 from python import gguf_check as gc
-from tests.fixtures import OfflineCase, gguf, safetensors
+from tests.fixtures import OfflineCase, gguf, safetensors, zipped
 from tests.samples import _build_gguf_raw, _onnx_ext_tensor, _pb_ld, _varint
 
 
@@ -73,3 +76,50 @@ class Layouts(OfflineCase):
                 row = gc.scan_onnx(reader, str(path))
                 self.assertIn("REF-001", [r["id"] for r in row["regeln"]])
                 self.assertEqual(row["abdeckung"]["onnx_protobuf"], "vollständig (Streaming)")
+
+
+REFERENCE = b"cos\nfixture\n."
+
+
+def npy(descr: str, data: bytes = b"") -> bytes:
+    header = repr(dict(descr=descr, shape=(1,), fortran_order=False)).encode() + b"\n"
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header + data
+
+
+class Streams(OfflineCase):
+    def test_literal_zip_marker(self) -> None:
+        prefix = b"\x80\x04C\x04PK\x05\x060"
+        self.assertEqual(self.scan("x.pt", prefix + b"N.")["schweregrad"], "OK")
+        self.assertEqual(self.scan("x.pt", prefix + REFERENCE)["regeln"][0]["id"], "PKL-001")
+
+    def test_joined_bzip2(self) -> None:
+        data = bz2.compress(REFERENCE[:3]) + bz2.compress(REFERENCE[3:])
+        self.assertEqual(self.scan("x.joblib", data)["regeln"][0]["id"], "PKL-001")
+        with patch.object(gc, "MAX_PICKLE_BYTES", 8):
+            self.assertEqual(self.scan("x.joblib", data)["status"], "UNKLAR")
+
+    def test_zlib_levels(self) -> None:
+        for level in (1, 3, 6, 9):
+            row = self.scan("x.joblib", zlib.compress(REFERENCE, level))
+            self.assertEqual(row["regeln"][0]["id"], "PKL-001")
+
+    def test_pickle_state(self) -> None:
+        for data in (b".", b"\x80\x04h\x03.", b"\x80\x04\x95" + struct.pack("<Q", 3) + b"N."):
+            self.assertEqual(self.scan("x.pkl", data)["status"], "UNKLAR")
+        self.assertEqual(self.scan("x.pkl", b"\x80\x05\x97.")["status"], "OK")
+
+    def test_additems(self) -> None:
+        data = b"\x80\x04\x8c\x08builtins\x8f(K\x01K\x02\x900\x8c\x03set\x93."
+        self.assertEqual(self.scan("x.pkl", data)["schweregrad"], "OK")
+
+    def test_object_dtypes(self) -> None:
+        for dtype in ("object_", "2O", "(2,)O", "|O"):
+            data = npy(dtype, REFERENCE)
+            for name, raw in (("x.npy", data), ("x.npz", zipped("a.npy", data))):
+                self.assertEqual(self.scan(name, raw)["regeln"][0]["id"], "PKL-001")
+
+    def test_numeric_layout(self) -> None:
+        for data in (npy("<f8"), npy("unknown"), b"\x93NUMPY\x01\0\x0f\0{'descr':'<i4'}"):
+            self.assertEqual(self.scan("x.npy", data)["status"], "UNKLAR")
+            self.assertEqual(self.scan("x.npz", zipped("a.npy", data))["status"], "UNKLAR")
+        self.assertEqual(self.scan("x.npy", npy("<f8", bytes(8)))["schweregrad"], "OK")

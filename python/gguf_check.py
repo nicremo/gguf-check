@@ -4178,6 +4178,7 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
     ops = 0
     stops = 0
     legacy_torch = False
+    frame_end = 0
     seen_hits: Set[Tuple[str, str, str]] = set()
     coverage = "vollständig" if 0 < len(data) <= MAX_PICKLE_BYTES else "unvollständig (Pickle)"
 
@@ -4288,9 +4289,17 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                 break
 
             name = opcode.name
-            if name in ("PROTO", "FRAME"):
+            if pos is not None and pos < frame_end and (name == "FRAME" or stream.tell() > frame_end):
+                coverage = "unvollständig (FRAME)"
+            if name == "FRAME":
+                frame_end = stream.tell() + arg
+                if frame_end > len(data):
+                    coverage = "unvollständig (FRAME)"
                 continue
-            elif name == "STOP":
+            if name == "STOP":
+                if not stack or stack[-1] is _MARK_SENTINEL or stream.tell() < frame_end:
+                    coverage = "unvollständig (STOP)"
+                frame_end = 0
                 tail = data[stream.tell():stream.tell() + 4096]
                 marker = _program_marker(tail)
                 if marker:
@@ -4309,7 +4318,7 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                           "FLOAT", "BINFLOAT", "STRING", "BINSTRING", "SHORT_BINSTRING",
                           "UNICODE", "SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8",
                           "BYTES", "SHORT_BINBYTES", "BINBYTES", "BINBYTES8", "BYTEARRAY8",
-                          "NONE", "NEWTRUE", "NEWFALSE"):
+                          "NONE", "NEWTRUE", "NEWFALSE", "NEXT_BUFFER"):
                 stack.append(arg)
                 if stops == 0 and ops <= 2 and arg == _TORCH_LEGACY_MAGIC:
                     legacy_torch = True
@@ -4395,6 +4404,8 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                 if stack and len(memo) < 200_000:
                     memo[len(memo)] = stack[-1]
             elif name in ("GET", "BINGET", "LONG_BINGET"):
+                if arg not in memo:
+                    coverage = "unvollständig (Memo)"
                 stack.append(memo.get(arg))
             elif name == "POP":
                 if stack:
@@ -4426,14 +4437,14 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                 b = stack.pop() if stack else None
                 a = stack.pop() if stack else None
                 stack.append((a, b, c))
-            elif name in ("APPEND", "ADDITEMS", "SETITEM"):
+            elif name in ("APPEND", "SETITEM"):
                 if name == "SETITEM":
                     if len(stack) >= 2:
                         stack.pop()
                         stack.pop()
                 elif stack:
                     stack.pop()
-            elif name in ("APPENDS", "SETITEMS"):
+            elif name in ("APPENDS", "SETITEMS", "ADDITEMS"):
                 while stack and stack[-1] is not _MARK_SENTINEL:
                     stack.pop()
                 if stack and stack[-1] is _MARK_SENTINEL:
@@ -4555,7 +4566,7 @@ class _ArchiveScan:
         self.findings = findings
         self.remaining = MAX_ARCHIVE_TOTAL_BYTES
         self.entries = MAX_ARCHIVE_MEMBERS
-        self.npy_headers: Dict[bytes, bool] = {}
+        self.npy_headers: Dict[bytes, Tuple[bool, int]] = {}
 
     def _reserve(self, size: int, limit: int) -> None:
         # Charge before reading so a failing CRC or decoder cannot restore the budget.
@@ -4738,8 +4749,17 @@ def scan_pickle_or_pytorch(
     if progress_cb:
         progress_cb(L("Scanning Pickle/PyTorch container", "Pickle/PyTorch-Container prüfen"))
 
-    # 1. ZIP-based container (modern PyTorch .pt/.pth/.bin or .npz)
-    if head.startswith(b"PK\x03\x04") or (label.lower().endswith((".pt", ".bin", ".ckpt", ".pth", ".npz")) and b"PK\x05\x06" in reader.read_at(max(0, reader.size - 65557), 65557)):
+    # A literal ZIP end marker in a Pickle is not enough to select the ZIP reader.
+    is_zip = head.startswith(b"PK\x03\x04")
+    if not is_zip and label.lower().endswith((".pt", ".bin", ".ckpt", ".pth", ".npz")):
+        tail = reader.read_at(max(0, reader.size - 65557), 65557)
+        if b"PK\x05\x06" in tail:
+            try:
+                with _open_zip(_ArchiveView(reader)) as probe:
+                    is_zip = bool(probe.infolist())
+            except (zipfile.BadZipFile, EOFError, ValueError, NotImplementedError):
+                pass
+    if is_zip:
         res["format"] = "PyTorch-ZIP" if not label.lower().endswith(".npz") else "NumPy-NPZ"
         try:
             with _open_zip(_ArchiveView(reader)) as zf:
@@ -4763,7 +4783,9 @@ def scan_pickle_or_pytorch(
         findings.extend(nf)
         coverage["npy"] = ncov
     # 3. Compressed joblib / pickle (gzip, bz2, xz, zlib)
-    elif head.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x78\x9c", b"\x78\xda")):
+    elif head.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00")) or (
+            len(head) >= 2 and head[0] & 15 == 8 and head[0] <= 0x78
+            and int.from_bytes(head[:2], "big") % 31 == 0):
         res["format"] = "Komprimiertes Pickle/Joblib"
         raw_comp = reader.read_at(0, min(reader.size, 16 << 20))
         decomp: Optional[bytes] = None
@@ -4771,10 +4793,29 @@ def scan_pickle_or_pytorch(
             if head.startswith(b"\x1f\x8b"):
                 with gzip.GzipFile(fileobj=io.BytesIO(raw_comp)) as gz:
                     decomp = gz.read(MAX_PICKLE_BYTES)
-            else:
-                if head.startswith(b"BZh"):
+            elif head.startswith(b"BZh"):
+                # Concatenated streams share one output budget. Preserve a readable prefix.
+                pending = raw_comp
+                parts = []
+                remaining = MAX_PICKLE_BYTES
+                for _ in range(128):
+                    reader._check_budget()
                     decoder = bz2.BZ2Decompressor()
-                elif head.startswith(b"\xfd7zXZ\x00"):
+                    try:
+                        part = decoder.decompress(pending, max_length=remaining)
+                    except OSError:
+                        coverage["dekompression"] = "fehlerhaft"
+                        break
+                    parts.append(part)
+                    remaining -= len(part)
+                    pending = decoder.unused_data
+                    if not decoder.eof or not pending or not remaining:
+                        break
+                if not decoder.eof or pending:
+                    coverage["dekompression"] = "unvollständig"
+                decomp = b"".join(parts)
+            else:
+                if head.startswith(b"\xfd7zXZ\x00"):
                     decoder = lzma.LZMADecompressor(memlimit=64 << 20)
                 else:
                     decoder = zlib.decompressobj()
@@ -4818,7 +4859,7 @@ def scan_pickle_or_pytorch(
 
 
 def _read_npy(stream: Any, size: int, region: str, budget: int,
-              headers: Optional[Dict[bytes, bool]] = None) -> Tuple[List[RuleFinding], str, int]:
+              headers: Optional[Dict[bytes, Tuple[bool, int]]] = None) -> Tuple[List[RuleFinding], str, int]:
     """Read the header only for numeric arrays. Inspect object data statically."""
     cap = min(size, budget, MAX_ARCHIVE_MEMBER_BYTES)
     if cap <= 0:
@@ -4838,24 +4879,28 @@ def _read_npy(stream: Any, size: int, region: str, budget: int,
         header = data[offset:].rstrip()
         if len(header) > 65536 or header.count(b",") > 8192:
             raise ValueError("NPY header budget")
-        # NPZ often repeats identical headers. Cache only the dtype decision per archive.
-        objects = headers.get(data) if headers is not None and end <= 512 else None
-        if objects is None:
+        # Cache the layout, but always check the current member's size and body.
+        layout = headers.get(data) if headers is not None and end <= 512 else None
+        if layout is None:
             text = header.decode("utf-8" if prefix[6] == 3 else "latin1")
             if prefix[6] < 3:
                 text = re.sub(r"(?<=[(\s,]\d)L\b|(?<=\d\d)L\b", "", text)  # Python 2 wrote shapes such as (2L,).
             fields = ast.literal_eval(text)
             if not isinstance(fields, dict) or "descr" not in fields:
                 raise ValueError("NPY header")
-            objects = _object_dtype(fields["descr"])
+            objects, width = _npy_dtype(fields["descr"])
+            valid = isinstance(fields.get("fortran_order"), bool) and isinstance(fields.get("shape"), tuple)
+            count = _npy_count(fields["shape"]) if valid else -1
+            layout = objects, width * count if valid else -1
             if headers is not None and end <= 512 and len(headers) < 128:
-                headers[data] = objects
+                headers[data] = layout
+        objects, expected = layout
     except (SyntaxError, ValueError, TypeError, RecursionError):
         return [], "unvollständig (NPY)", len(data)
     if objects:
         body = stream.read(min(cap - end, MAX_PICKLE_BYTES))
         pf, pcov, _ = analyze_pickle_bytes(body, region=f"{region}:object_pickle")
-        if not body or end + len(body) != size:
+        if expected < 0 or not body or end + len(body) != size:
             pcov = "unvollständig (Budget)"
         if not pf:
             pf.append(RuleFinding(
@@ -4871,19 +4916,41 @@ def _read_npy(stream: Any, size: int, region: str, budget: int,
                 aktion=L("Load only from a trusted source.", "Nur aus vertrauenswürdiger Quelle laden."),
             ))
         return pf, pcov, end + len(body)
+    if expected < 0 or size - end < expected:
+        return [], "unvollständig (NPY)", end
     return [], "vollständig (numerisches Array)", end
 
 
-def _object_dtype(descr: Any) -> bool:
+def _npy_count(shape: tuple) -> int:
+    count = 1
+    for axis in shape:
+        if type(axis) is not int or not 0 <= axis < 1 << 64:
+            raise ValueError("NPY shape")
+        count = min(count * axis, 1 << 64)
+    return count
+
+
+def _npy_dtype(descr: Any) -> Tuple[bool, int]:
+    """Return object presence and fixed item width for NumPy's on-disk descriptors."""
     if isinstance(descr, str):
-        return re.fullmatch(r"[|<>=]?O[0-9]*", descr) is not None or descr == "object"
+        if re.search(r"(?:^|[<>=|,\s)\d])(?:O[0-9]*|object_?)(?:,|$)", descr):
+            return True, 0
+        match = re.fullmatch(r"[|<>=]?([biufcSUVmM])(\d{1,20})(?:\[[^\]]+\])?", descr)
+        if not match:
+            raise ValueError("NPY dtype")
+        kind, width = match.groups()
+        return False, int(width) * (4 if kind == "U" else 1)
     if isinstance(descr, list):
-        seen = False
+        objects = False
+        width = 0
         for field in descr:
             if not isinstance(field, tuple) or len(field) not in (2, 3):
                 raise ValueError("NPY field")
-            seen |= _object_dtype(field[1])
-        return seen
+            obj, item = _npy_dtype(field[1])
+            objects |= obj
+            shape = field[2] if len(field) == 3 else ()
+            width += item * _npy_count(shape if isinstance(shape, tuple) else (shape,))
+        return objects, min(width, 1 << 64)
     raise ValueError("NPY dtype")
 
 

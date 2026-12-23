@@ -92,7 +92,7 @@ class RealFiles(OfflineCase):
     def test_python2_numpy_header(self) -> None:
         for shape, result in (("(2L,)", "OK"), ("(12L, 3L)", "OK"), ("(xL,)", "UNKLAR")):
             header = ("{'descr': '<f8', 'fortran_order': False, 'shape': %s, }" % shape).encode()
-            data = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header + bytes(16)
+            data = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header + bytes(288 if shape == "(12L, 3L)" else 16)
             self.assertEqual(self.scan("x.npy", data)["schweregrad"], result, shape)
 
 
