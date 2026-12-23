@@ -174,8 +174,8 @@ class ResultTests(OfflineCase):
         with self.assertRaisesRegex(ValueError, "10 bytes"):
             gc._pb_read_varint(b"\x80" * 10, 0, 10)
         with patch.object(gc.sys, "platform", "darwin"), patch.object(
-            os.path, "isdir", return_value=False
-        ):
+            gc.os, "name", "posix"
+        ), patch.object(os.path, "isdir", return_value=False):
             self.assertEqual(discover_local_volumes()[0][0][0], "Startup volume")
 
     @unittest.skipUnless(os.name == "posix", "PTY")

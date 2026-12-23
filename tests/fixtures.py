@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -53,6 +54,17 @@ def zipped(name: str, data: bytes) -> bytes:
     return buf.getvalue()
 
 
+def make_link(target: Any, link: Any) -> bool:
+    """Create a symbolic link. Windows needs developer mode or extra rights for that."""
+    try:
+        os.symlink(str(target), str(link))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        return False
+    return True
+
+
 class OfflineCase(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -79,6 +91,10 @@ class OfflineCase(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
+
+    def link(self, link: Path, target: Path) -> None:
+        if not make_link(target, link):
+            self.skipTest("Symbolic links need extra rights on this system")
 
     def scan(self, name: str, data: bytes, mode: str = "standard") -> dict[str, Any]:
         path = self.write(name, data)

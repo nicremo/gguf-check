@@ -1,7 +1,7 @@
 {
   "name": "gguf-check",
   "version": "2.2.0",
-  "description": "Experimental script to scan local LLM files (GGUF, Safetensors, Pickle, ONNX, Keras, Ollama, Hugging Face) for hidden malware. Read-only, offline, interactive TUI.",
+  "description": "Experimental script to scan local LLM files (GGUF, Safetensors, Pickle, ONNX, Keras, Ollama, Hugging Face) for hidden malware. Read-only, local scans stay offline, interactive TUI.",
   "license": "MIT",
   "author": "Fabian (ichbinfabian)",
   "keywords": [

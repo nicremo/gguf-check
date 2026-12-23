@@ -225,9 +225,9 @@ class Review(OfflineCase):
             folder.mkdir(parents=True)
             blob = self.write(str(i) + "/blobs/source", b"")
             gc._build_synthetic_onnx(str(blob), "weights.dat")
-            (folder / "m.onnx").symlink_to(blob)
+            self.link(folder / "m.onnx", blob)
             shard = self.write(("outside" if outside else str(i) + "/blobs/safe"), b"fixture")
-            (folder / "weights.dat").symlink_to(shard)
+            self.link(folder / "weights.dat", shard)
             row = gc.scan_candidate_file(gc.ScanCandidate(str(folder / "m.onnx"), str(blob)))
             self.assertEqual(row["schweregrad"], "KRITISCH" if outside else "OK")
 
@@ -254,7 +254,7 @@ class Review(OfflineCase):
                 for fields in ([(key, 8, string(value)), (key, 8, string("safe"))],
                                [(key, 9, struct.pack("<IQ", 8, 401) + string("a") * 400 + string(value))]):
                     self.assertEqual("TPL-001" in self.rules("x.gguf", gguf(metadata=fields)), hit)
-        data = gguf(metadata=[("languages", 9, struct.pack("<IQ", 8, 1) + string("x" * 300000))])
+        data = gguf(metadata=[("languages", 9, struct.pack("<IQ", 8, 1) + string("x" * 1100000))])
         self.assertEqual(self.scan("x.gguf", data)["status"], "UNKLAR")
 
     def test_token_limits(self) -> None:
@@ -499,7 +499,7 @@ class Review(OfflineCase):
             link = self.root / "manifests-v2/ollama.com/library/demo/latest"
             link.parent.mkdir(parents=True, exist_ok=True)
             link.unlink(missing_ok=True)
-            link.symlink_to(self.root / target)
+            self.link(link, self.root / target)
             return gc.scan_ollama_stores([("test", str(self.root))])[1]
 
         linked = store("blobs/sha256-" + "a" * 64)

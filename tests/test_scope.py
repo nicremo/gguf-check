@@ -20,7 +20,7 @@ class ScopeTests(OfflineCase):
 
     def test_symlink(self) -> None:
         link = self.root / "link.gguf"
-        link.symlink_to(self.write("real.gguf", gguf()))
+        self.link(link, self.write("real.gguf", gguf()))
         self.assertEqual(self.invoke(str(link))[0], 2)
 
     def test_http_failure(self) -> None:
@@ -103,7 +103,7 @@ class ScopeTests(OfflineCase):
         snap = cache / "snapshots" / "main"
         snap.mkdir(parents=True)
         for name in ("tokenizer_config.json", "config.json"):
-            (snap / name).symlink_to(blob)
+            self.link(snap / name, blob)
         code, out, _ = self.invoke(
             str(snap / "tokenizer_config.json"),
             str(snap / "config.json"),
@@ -140,7 +140,7 @@ class ScopeTests(OfflineCase):
 
     def test_resolved_blob_must_remain_regular(self) -> None:
         blob = self.root / "blob"
-        blob.symlink_to(self.write("other.gguf", gguf()))
+        self.link(blob, self.write("other.gguf", gguf()))
         candidate = gc.ScanCandidate("model.gguf", str(blob), is_hf_link=True)
         result = gc.scan_candidate_file(candidate, mode="only")
         self.assertEqual(result["status"], "FEHLER")

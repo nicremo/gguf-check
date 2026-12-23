@@ -9,6 +9,8 @@ import zipfile
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from tests.fixtures import make_link
+
 CLEAN_TPL = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}"
 FAKE_PE = (
     b"MZ"
@@ -610,11 +612,11 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
     tok_hash = hashlib.sha256(tok_cfg_bytes).hexdigest()
     with open(os.path.join(hf_t11, "blobs", tok_hash), "wb") as f:
         f.write(tok_cfg_bytes)
-    os.symlink(
+    if make_link(
         os.path.join("..", "..", "blobs", tok_hash),
         os.path.join(hf_t11, "snapshots", "rev1", "tokenizer_config.json"),
-    )
-    cases.append(TestCase("T11", "templates/t11_hf_cache_symlink", "standard", "ALERT"))
+    ):
+        cases.append(TestCase("T11", "templates/t11_hf_cache_symlink", "standard", "ALERT"))
     tpl_list = [{"name": f"v{i}", "template": CLEAN_TPL} for i in range(16)]
     tpl_list.append(
         {
@@ -842,19 +844,20 @@ def build_all_fixtures(out_dir: str) -> List[TestCase]:
         f.write("SYNTHETIC_OUTSIDE_FILE\n")
     f03_dir = p("formats/f03_hf_index_symlink")
     os.makedirs(f03_dir, exist_ok=True)
-    os.symlink(outside_f03, os.path.join(f03_dir, "model-00001-of-00001.safetensors"))
+    linked = make_link(outside_f03, os.path.join(f03_dir, "model-00001-of-00001.safetensors"))
     with open(
         os.path.join(f03_dir, "model.safetensors.index.json"), "w", encoding="utf-8"
     ) as f:
         json.dump({"weight_map": {"w": "model-00001-of-00001.safetensors"}}, f)
-    cases.append(
-        TestCase(
-            "F03",
-            "formats/f03_hf_index_symlink/model.safetensors.index.json",
-            "standard",
-            "ALERT",
+    if linked:
+        cases.append(
+            TestCase(
+                "F03",
+                "formats/f03_hf_index_symlink/model.safetensors.index.json",
+                "standard",
+                "ALERT",
+            )
         )
-    )
     m01_root = p("ollama/m01_malspark_layout")
     m01_man_dir = os.path.join(
         m01_root, "manifests", "registry.ollama.ai", "timdedid", "qwen3-1.7b-cyber"

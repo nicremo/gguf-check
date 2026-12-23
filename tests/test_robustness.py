@@ -164,10 +164,8 @@ class RobustnessTests(OfflineCase):
                 "--version",
             ],
             capture_output=True,
-            env={
-                "PATH": os.environ["PATH"],
-                "GGUF_CHECK_PYTHON": str(self.root / "missing"),
-            },
+            # Node needs SystemRoot on Windows, so keep the inherited environment.
+            env=dict(os.environ, GGUF_CHECK_PYTHON=str(self.root / "missing")),
             timeout=10,
         )
         self.assertEqual(result.returncode, 127)

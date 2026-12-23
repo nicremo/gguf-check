@@ -17,6 +17,9 @@ Experimental release. The standalone scanner continues to use only the Python st
 
 ### Inspection
 
+- Tested on real Windows 11, Linux arm64, Linux x64 and macOS machines with existing model collections.
+- Large tokenizers from current models such as Qwen, Gemma and Llama no longer make a standard scan unclear. Merged GGUF files with a shard count of 0 no longer raise an alert.
+- Read PyTorch files saved before version 1.6, Python 2 NumPy headers and Ollama manifest lists with several runner variants.
 - Preserved incomplete results across duplicate names, truncated metadata, skipped model entries, compressed stream tails and oversized tensor gaps. A damaged member no longer stops inspection of independent archive entries. Reports distinguish partial checks from planned samples and empty results.
 - Checked Pickle preambles in PyTorch archives, nested ZIP members and ONNX sparse tensor references. Separated NumPy field names from object dtypes. Sampled HDF5 weight markers inside Keras archives.
 - Checked original template line boundaries alongside bounded literal normalization. Added support for additional `.jinja2` templates and `.modelfile` filenames. Reduced false alarms on descriptive PowerShell labels and optional Safetensors metadata.
@@ -27,6 +30,10 @@ Experimental release. The standalone scanner continues to use only the Python st
 
 ### Reliability
 
+- On Windows, reports can be updated in place, absolute Hugging Face cache links are followed and `--json -` always writes UTF-8. Registry entries that cannot be read are reported.
+- Linux startup checks follow unit aliases instead of reporting them as unreadable.
+- Report targets are checked before the scan starts. `--max-file-seconds` now also applies to deep scans.
+- Alerts lead the HTML summary and the interface message even when another file could not be checked.
 - Bounded archive reads, directory allocation and decompression. Batched GGUF string-array reads and skipped uncompressed numeric NumPy array bodies. Compressed entries are checked against actual expansion limits. ZIP compression other than stored or DEFLATE is unsupported for inspected members.
 - Improved cancellation, terminal restoration, signal forwarding, closed-pipe handling, language selection, control-character filtering and launcher errors.
 - The findings screen now shows incomplete checks, sampling and system alerts. HTML counts include Ollama results. JSON escapes direction controls while preserving decoded paths.

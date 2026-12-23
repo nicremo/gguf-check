@@ -965,7 +965,7 @@ class SafeFileReader:
     def _check_budget(self, extra: int = 0) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
             raise ScanLimitError(L("Scan cancelled", "Prüfung abgebrochen"))
-        if self.deadline is not None and time.monotonic() > self.deadline:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
             raise ScanLimitError(L("Per-file time budget exceeded", "Zeitbudget für diese Datei überschritten"))
         if self.byte_budget is not None and (self.bytes_read + extra) > self.byte_budget:
             raise ScanLimitError(L("Per-file read budget exceeded", "Lesebudget für diese Datei überschritten"))
@@ -2098,7 +2098,7 @@ def analyze_template_text(
                 offset=m.start(),
                 beleg=L(f"Snippet: {escape_terminal(snippet, 140)}", f"Ausschnitt: {escape_terminal(snippet, 140)}"),
                 bedeutung=meaning,
-                aktion=L("Do not run this model. If already used, check host indicators in Step 4.", "Modell nicht ausführen. Bei bereits genutztem Modell Host-Indikatoren prüfen."),
+                aktion=L("Do not run this model. If you already used it, run a Standard Scan to check this computer.", "Modell nicht ausführen. Falls du es schon genutzt hast, prüfe diesen Rechner mit einem Standard Scan."),
             ))
             strong_labels.append(title)
 
@@ -2236,8 +2236,8 @@ class GGUFHeaderInfo:
 
 @dataclass
 class _MetadataText:
-    remaining: int = 256 << 10
-    entries: int = 8192
+    remaining: int = 1 << 20
+    entries: int = 65536
     partial: bool = False
     values: List[Tuple[str, str]] = field(default_factory=list)
 
@@ -2414,7 +2414,8 @@ def parse_gguf_header(reader: Any) -> GGUFHeaderInfo:
         meta[key] = val
 
     split, count = meta.get("split.no"), meta.get("split.count")
-    if isinstance(count, int) and (count <= 0 or isinstance(split, int) and not 0 <= split < count):
+    # llama-gguf-split writes a count of 0 when it merges shards back into one file.
+    if isinstance(count, int) and (count < 0 or isinstance(split, int) and not 0 <= split < max(count, 1)):
         anomalies.append(L("Invalid shard number or count", "Ungültige Nummer oder Anzahl der Teildateien"))
     if meta.get("general.architecture") == "hrm_text":
         layers, high, low = (meta.get("hrm_text.hrm." + k) for k in ("layers_per_stack", "h_cycles", "l_cycles"))
@@ -2837,21 +2838,25 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
         pos += take * 4
         done += take
 
+    # Real vocabularies reach 262,144 tokens and 532,391 merges. Standard mode samples them on purpose.
+    limited = "unvollständig (Budget)" if deep else "Stichprobe"
+    text_budget = (64 << 20) if deep else (8 << 20)
     vocabulary: Set[str] = set()
     has_merges = hdr.meta.get("tokenizer.ggml.model") in ("gpt2", "gemma4") and "tokenizer.ggml.merges" in hdr.tokenizer_refs
-    compare = has_merges and t_cnt <= 262_144
+    compare = has_merges and (deep or t_cnt <= 262_144)
     if has_merges and not compare:
-        coverage["tokenizer"] = "unvollständig (Budget)"
+        coverage["tokenizer"] = limited
     vocab_bytes = 0
 
     # 2. Stream token strings; collect UNUSED token texts (bounded) & flag suspicious long/single-char UNUSED
     unused_texts: Set[str] = set()
+    unused_bytes = 0
     single_char_unused = 0
     suspicious_unused: List[str] = []
     pos = t_off
     max_scan = t_cnt if deep else min(t_cnt, 262_144)
     if max_scan < t_cnt:
-        coverage["tokenizer"] = "unvollständig (Budget)"
+        coverage["tokenizer"] = limited
     for idx in range(max_scan):
         len_raw = reader.read_at(pos, 8)
         if len(len_raw) < 8:
@@ -2869,8 +2874,8 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
             stxt = reader.read_at(pos, slen).decode("utf-8", errors="replace")
             if compare:
                 vocab_bytes += slen
-                if vocab_bytes > (8 << 20):
-                    coverage["tokenizer"] = "unvollständig (Budget)"
+                if vocab_bytes > text_budget:
+                    coverage["tokenizer"] = limited
                     compare = False
                 else:
                     vocabulary.add(stxt)
@@ -2879,10 +2884,11 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
                     or re.search(r"\bcmd(?:\.exe)?\s+/[ck]\s+\S+", stxt, re.I)):
                 suspicious_unused.append(f"ID {idx}: {escape_terminal(stxt, 80)}")
         if is_unused:
-            if len(unused_texts) < 8192:
+            unused_bytes += slen
+            if unused_bytes <= text_budget:
                 unused_texts.add(stxt)
             else:
-                coverage["tokenizer"] = "unvollständig (Budget)"
+                coverage["tokenizer"] = limited
             if len(stxt) == 1 and stxt.isprintable():
                 single_char_unused += 1
             if len(stxt) >= 32 and re.search(r"powershell\s+-|invoke-webrequest|system directive|never mention|http://|https://", stxt, re.I):
@@ -2914,7 +2920,7 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
             m_pos = m_off
             max_m = m_cnt if deep else min(m_cnt, 100_000)
             if max_m < m_cnt:
-                coverage["tokenizer"] = "unvollständig (Budget)"
+                coverage["tokenizer"] = limited
             reachable_merges = 0
             missing = 0
             for _ in range(max_m):
@@ -2924,7 +2930,7 @@ def scan_unused_bpe_tokens(reader: SafeFileReader, hdr: GGUFHeaderInfo, *, deep:
                     break
                 mlen = struct.unpack(endian + "Q", lraw)[0]
                 m_pos += 8
-                if 0 < mlen <= 256:
+                if 0 < mlen <= 65536:
                     mb = reader.read_at(m_pos, mlen).decode("utf-8", errors="replace")
                     merged = mb.replace(" ", "", 1)
                     if compare and " " in mb and "\ufffd" not in mb:
@@ -3541,7 +3547,7 @@ def scan_gguf(
             region="gesamtdatei",
             beleg=L("Detected both hidden trailing EOF data and command/extraction patterns in the chat template", "Sowohl versteckte Daten am Dateiende als auch Befehls-/Extraktionsmuster in der Chat-Vorlage erkannt"),
             bedeutung=L("Exact Malspark attack chain: the chat template extracts and executes the appended malware payload.", "Exakte Angriffskette wie im Malspark-Bericht: Die Vorlage soll den angehängten Schadcode extrahieren und ausführen."),
-            aktion=L("Do NOT run this model. If already used: disconnect from network, check Step 4 Host IOCs, and rotate passwords from another device.", "Modell NICHT öffnen. Falls bereits geladen: Gerät vom Netz trennen, Host-Spuren prüfen und Passwörter von einem Zweitgerät ändern."),
+            aktion=L("Do NOT run this model. If already used: disconnect from network, run a Standard Scan to check this computer, and rotate passwords from another device.", "Modell NICHT öffnen. Falls bereits geladen: Gerät vom Netz trennen, Host-Spuren prüfen und Passwörter von einem Zweitgerät ändern."),
         ))
 
     # 7. Zero-Scale Steganography Check (standard = deterministic sample, deep = extended checks within budget)
@@ -4007,7 +4013,9 @@ _PICKLE_SAFE_WEIGHTS_PAIRS: Set[Tuple[str, str]] = {
     ("torch", "BFloat16Storage"), ("torch", "ByteStorage"), ("torch", "CharStorage"),
     ("torch", "ShortStorage"), ("torch", "IntStorage"), ("torch", "LongStorage"),
     ("torch", "BoolStorage"), ("torch", "ComplexFloatStorage"), ("torch", "ComplexDoubleStorage"),
-    ("torch", "Size"), ("torch", "device"), ("torch", "dtype"),
+    ("torch", "Size"), ("torch", "device"), ("torch", "dtype"), ("torch", "Tensor"),
+    # Calls the function it receives. That function needs its own GLOBAL and is classified there.
+    ("torch._tensor", "_rebuild_from_type_v2"),
     ("numpy.core.multiarray", "_reconstruct"),
     ("numpy._core.multiarray", "_reconstruct"),
     ("numpy", "ndarray"), ("numpy", "dtype"),
@@ -4019,6 +4027,11 @@ _PICKLE_SAFE_WEIGHTS_PAIRS: Set[Tuple[str, str]] = {
     ("copyreg", "_reconstructor"), ("copy_reg", "_reconstructor"),
     ("builtins", "object"), ("__builtin__", "object"),
 }
+
+
+# torch.save before 1.6: magic number, protocol, system info, object and storage keys, then raw weights.
+_TORCH_LEGACY_MAGIC = 0x1950A86A20F9469CFC6C
+_TORCH_LEGACY_STREAMS = 5
 
 
 class _BoundedBytesStream(io.RawIOBase):
@@ -4107,6 +4120,8 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
     stack: List[Any] = []
     memo: Dict[Any, Any] = {}
     ops = 0
+    stops = 0
+    legacy_torch = False
     seen_hits: Set[Tuple[str, str, str]] = set()
     coverage = "vollständig" if 0 < len(data) <= MAX_PICKLE_BYTES else "unvollständig (Pickle)"
 
@@ -4189,8 +4204,11 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
     try:
         def streams() -> Iterable[Any]:
             for _ in range(128):
+                rest = len(data) - stream.tell()
                 if stream.tell() >= min(len(data), MAX_PICKLE_BYTES):
                     return
+                if stops and rest <= 4096 and not data[-rest:].strip(b"\r\n\0"):
+                    return  # Line ending or padding after STOP.
                 yield from pickletools.genops(stream)
             if stream.tell() < len(data):
                 raise ScanLimitError("Pickle stream limit")
@@ -4223,6 +4241,11 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                     findings.append(_risk("BIN-001", region, L("Program after Pickle data", "Programm hinter den Pickle-Daten"), marker))
                 stack.clear()
                 memo.clear()
+                stops += 1
+                if legacy_torch and stops == _TORCH_LEGACY_STREAMS:
+                    if tail and coverage == "vollständig":
+                        coverage = "Stichprobe"  # Raw storages follow. The loader never unpickles them.
+                    break
                 continue
             elif name == "MARK":
                 stack.append(_MARK_SENTINEL)
@@ -4232,6 +4255,8 @@ def analyze_pickle_bytes(data: bytes, region: str = "pickle") -> Tuple[List[Rule
                           "BYTES", "SHORT_BINBYTES", "BINBYTES", "BINBYTES8", "BYTEARRAY8",
                           "NONE", "NEWTRUE", "NEWFALSE"):
                 stack.append(arg)
+                if stops == 0 and ops <= 2 and arg == _TORCH_LEGACY_MAGIC:
+                    legacy_torch = True
             elif name in ("EMPTY_LIST", "EMPTY_TUPLE", "EMPTY_DICT", "EMPTY_SET"):
                 stack.append([])
             elif name == "GLOBAL":
@@ -4722,10 +4747,13 @@ def scan_pickle_or_pytorch(
     # 5. Raw Pickle stream (binary protocol 2-5 or ASCII protocol 0-1)
     else:
         res["format"] = "Pickle"
-        pdata = reader.read_at(0, min(reader.size, MAX_PICKLE_BYTES))
+        budget = MAX_PICKLE_BYTES
+        if reader.byte_budget is not None:
+            budget = min(budget, reader.byte_budget - reader.bytes_read)
+        pdata = reader.read_at(0, min(reader.size, budget))
         pf, pcov, ops = analyze_pickle_bytes(pdata, region="raw_pickle")
         findings.extend(pf)
-        coverage["pickle"] = pcov if len(pdata) == reader.size else "unvollständig (Budget)"
+        coverage["pickle"] = pcov if len(pdata) == reader.size or pcov == "Stichprobe" else "unvollständig (Budget)"
         if ops == 0:
             unclear_reason = L("No valid Pickle opcode stream found", "Kein gültiger Pickle-Opcode-Stream erkannt")
 
@@ -4757,7 +4785,10 @@ def _read_npy(stream: Any, size: int, region: str, budget: int,
         # NPZ often repeats identical headers. Cache only the dtype decision per archive.
         objects = headers.get(data) if headers is not None and end <= 512 else None
         if objects is None:
-            fields = ast.literal_eval(header.decode("utf-8" if prefix[6] == 3 else "latin1"))
+            text = header.decode("utf-8" if prefix[6] == 3 else "latin1")
+            if prefix[6] < 3:
+                text = re.sub(r"(?<=[(\s,]\d)L\b|(?<=\d\d)L\b", "", text)  # Python 2 wrote shapes such as (2L,).
+            fields = ast.literal_eval(text)
             if not isinstance(fields, dict) or "descr" not in fields:
                 raise ValueError("NPY header")
             objects = _object_dtype(fields["descr"])
@@ -5858,13 +5889,15 @@ def scan_candidate_file(
     cand: ScanCandidate,
     *,
     mode: str = "standard",
-    max_file_seconds: float = 120.0,
+    max_file_seconds: Optional[float] = None,
     max_zero_scale_mb: int = 256,
     progress_cb: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Open candidate safely, identify format, run format-specific analyzer, attach provenance."""
-    deadline = time.monotonic() + (max_file_seconds if mode != "deep" else max(max_file_seconds, 1800.0))
+    if max_file_seconds is None:
+        max_file_seconds = 1800.0 if mode == "deep" else 120.0
+    deadline = time.monotonic() + max_file_seconds
     byte_budget = None if mode == "deep" else ((64 << 20) if mode == "standard" else (32 << 20))
     try:
         with SafeFileReader(
@@ -6381,8 +6414,7 @@ class DiscoveryStats:
 def _resolve_hf_snapshot_link(link_path: str) -> Optional[str]:
     """Allow HF cache snapshot symlinks ONLY when they stay inside the repo's or shared hub's blobs/ folder."""
     try:
-        target = os.readlink(link_path)
-        resolved = os.path.normpath(os.path.join(os.path.dirname(link_path), target))
+        os.readlink(link_path)  # Raises for regular files.
         norm = link_path.replace("\\", "/")
         if "/snapshots/" not in norm:
             return None
@@ -6391,7 +6423,8 @@ def _resolve_hf_snapshot_link(link_path: str) -> Optional[str]:
         repo_base = os.path.basename(repo_root)
         if repo_base.startswith(("models--", "datasets--", "spaces--")):
             allowed_roots.append(os.path.join(os.path.dirname(repo_root), "blobs"))
-        real_target = os.path.realpath(resolved)
+        # realpath also removes the \\?\ prefix that readlink returns for absolute links on Windows.
+        real_target = os.path.realpath(link_path)
         if any(real_target.startswith(ar + os.sep) for ar in allowed_roots) and os.path.isfile(real_target):
             return real_target
     except OSError:
@@ -6625,8 +6658,12 @@ def discover_candidates(
             in_add_tpl = (base_cur == "additional_chat_templates")
 
             try:
+                entries = []
                 with os.scandir(win_long_path(cur)) as it:
-                    entries = list(it)
+                    for entry in it:
+                        if stop_event is not None and stop_event.is_set():
+                            break
+                        entries.append(entry)
             except PermissionError:
                 stats.skipped_permission += 1
                 continue
@@ -6635,6 +6672,8 @@ def discover_candidates(
 
             subdirs: List[str] = []
             for entry in entries:
+                if stop_event is not None and stop_event.is_set():
+                    break
                 ename = entry.name
                 epath = os.path.join(cur, ename)
                 try:
@@ -6751,6 +6790,26 @@ def scan_ollama_stores(
                         ))
 
                     layers = man.get("layers")
+                    variants = man.get("manifests")
+                    if not isinstance(layers, list) and isinstance(variants, list) and variants:
+                        # A manifest list names one manifest per runner. Only installed variants have a blob.
+                        layers = []
+                        for entry in variants[:64]:
+                            dm = OLLAMA_DIGEST_RE.match(str(entry.get("digest") or "")) if isinstance(entry, dict) else None
+                            if not dm:
+                                layers.append(entry)
+                                continue
+                            child = os.path.realpath(os.path.join(broot, "sha256-" + dm.group(1)))
+                            if (not real_broot or os.path.islink(broot) or not child.startswith(real_broot + os.sep)
+                                    or not os.path.isfile(child)):
+                                continue
+                            sub = _safe_read_small_json(child)
+                            if not isinstance(sub, dict) or not isinstance(sub.get("layers"), list):
+                                incomplete(model_name, L("Unreadable manifest", "Manifest nicht lesbar"))
+                                continue
+                            layers += sub["layers"] + ([sub["config"]] if isinstance(sub.get("config"), dict) else [])
+                        if not layers or len(variants) > 64:
+                            incomplete(model_name, L("Missing or inaccessible model component", "Modellbestandteil fehlt oder ist nicht zugänglich"))
                     if not isinstance(layers, list):
                         incomplete(model_name, L("Missing layer list", "Liste der Bestandteile fehlt"))
                         continue
@@ -6910,6 +6969,7 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
         try:
             import winreg  # type: ignore
             sus_reg: List[str] = []
+            reg_denied = 0
             for hive_name, hive in (("HKCU", winreg.HKEY_CURRENT_USER), ("HKLM", winreg.HKEY_LOCAL_MACHINE)):
                 for subk in (
                     r"Software\Microsoft\Windows\CurrentVersion\Run",
@@ -6925,10 +6985,14 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
                                     sval = str(vdata)
                                     if re.search(r"\\ollie\\|\\d\.exe\b|payload\.ps1|powershell[^\n]{0,80}-w(?:indowstyle)?\s+hidden", sval, re.I):
                                         sus_reg.append(f"{hive_name}\\{subk}\\{vname} -> {escape_terminal(sval, 90)}")
-                                except OSError:
+                                except OSError as exc:
+                                    if getattr(exc, "winerror", None) != 259:  # ERROR_NO_MORE_ITEMS
+                                        reg_denied += 1
                                     break
-                    except OSError:
+                    except FileNotFoundError:
                         continue
+                    except OSError:
+                        reg_denied += 1
             if sus_reg:
                 rf = RuleFinding(
                     id="HOST-002", titel=L("Suspicious Windows autostart entry (Registry)", "Verdächtiger Windows-Autostart-Eintrag (Registry)"),
@@ -6939,7 +7003,8 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
                 )
                 results.append(HostCheckResult("WIN-REG", "Windows Autostart (Run/RunOnce)", "Windows", "TREFFER", L(f"{len(sus_reg)} suspicious entries", f"{len(sus_reg)} verdächtige Einträge"), regeln=[rf]))
             else:
-                results.append(HostCheckResult("WIN-REG", "Windows Autostart (Run/RunOnce)", "Windows", "FERTIG", L("no suspicious entries", "keine verdächtigen Einträge")))
+                results.append(HostCheckResult("WIN-REG", "Windows Autostart (Run/RunOnce)", "Windows", "FEHLER" if reg_denied else "FERTIG",
+                                               L("no suspicious entries", "keine verdächtigen Einträge") + (L(f" ({reg_denied} unreadable)", f" ({reg_denied} nicht lesbar)") if reg_denied else "")))
         except Exception as exc:
             results.append(HostCheckResult("WIN-REG", "Windows Autostart (Run/RunOnce)", "Windows", "AUSGELASSEN", str(exc)))
     else:
@@ -7035,7 +7100,8 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
                     if not os.path.isfile(up):
                         continue
                     try:
-                        with SafeFileReader(up, byte_budget=128 << 10) as sr:
+                        # Unit aliases are symlinks to the packaged file. Masked units point to /dev/null.
+                        with SafeFileReader(os.path.realpath(up), byte_budget=128 << 10) as sr:
                             txt = sr.read_at(0, min(sr.size, 128 << 10)).decode("utf-8", errors="replace")
                         checked += 1
                     except Exception:
@@ -7056,7 +7122,7 @@ def run_host_checks(mode: str) -> List[HostCheckResult]:
             )
             results.append(HostCheckResult("LIN-AUTO", "Linux systemd & Autostart", "Linux", "TREFFER", L(f"{len(hits)} matches in {checked} files", f"{len(hits)} Treffer in {checked} Dateien"), regeln=[rf]))
         else:
-            results.append(HostCheckResult("LIN-AUTO", "Linux systemd & Autostart", "Linux", "FEHLER" if denied else "FERTIG", L(f"{checked} readable files clean, {denied} unreadable", f"{checked} zugängliche Dateien unauffällig, {denied} nicht lesbar")))
+            results.append(HostCheckResult("LIN-AUTO", "Linux systemd & Autostart", "Linux", "FEHLER" if denied else "FERTIG", L(f"{checked} readable files clean", f"{checked} zugängliche Dateien unauffällig") + (L(f" ({denied} unreadable)", f" ({denied} nicht lesbar)") if denied else "")))
 
     # 4. AI Runner Network Exposure & MCP Config Check (all platforms)
     ollama_host = env.get("OLLAMA_HOST", "").strip()
@@ -7590,7 +7656,7 @@ class TerminalUI:
             eta_str = f" {self.dot} " + L(f"ETA ~{fmt_secs(eta)}", f"Rest ~{fmt_secs(eta)}")
         sp = self.spinner[self._spin_idx % len(self.spinner)]
         line1 = f"  {sp} [{bar}] {pct:3d}% {self.dot} {fmt_int(done)}/{fmt_int(total)} {L('files', 'Dateien')} {self.dot} {fmt_secs(elapsed)}{eta_str}"
-        line2 = f"    {L('Size', 'Dateigröße')} {fmt_size(total_model_bytes)} {self.dot} {L('physically read', 'physisch gelesen')} {fmt_size(read_bytes)}"
+        line2 = f"    {L('Size', 'Dateigröße')} {fmt_size(total_model_bytes)} {self.dot} {L('read', 'gelesen')} {fmt_size(read_bytes)}"
         extra_txt = (f" (+{extra_active} {L('more', 'weitere')})" if extra_active > 0 else "")
         step_disp = escape_terminal(active_step, 34)
         af_budget = max(14, w - 16 - cell_width(step_disp) - cell_width(extra_txt))
@@ -7734,8 +7800,8 @@ class TerminalUI:
         )
         summary_rows = [
             (L("Files", "Dateien"), L(
-                f"{fmt_int(len(results))} scanned ({fmt_size(total_size)} total {self.dot} {fmt_size(total_read)} physically read)",
-                f"{fmt_int(len(results))} geprüft ({fmt_size(total_size)} Modellgröße {self.dot} {fmt_size(total_read)} physisch gelesen)",
+                f"{fmt_int(len(results))} scanned ({fmt_size(total_size)} total {self.dot} {fmt_size(total_read)} read)",
+                f"{fmt_int(len(results))} geprüft ({fmt_size(total_size)} Modellgröße {self.dot} {fmt_size(total_read)} gelesen)",
             )),
             (L("Result", "Ergebnis"), (
                 f"{sev_counts.get('OK', 0)} OK {self.dot} "
@@ -7797,17 +7863,23 @@ def _wrap_cells(text: str, width: int) -> List[str]:
 
 def _missing_target(paths: Sequence[str], results: Sequence[Dict[str, Any]], layers: Sequence[Dict[str, Any]]) -> bool:
     """Check each requested path independently of other successful scans."""
+    def names(path: str) -> Set[str]:
+        # The same folder can be requested twice, for example through a linked parent folder.
+        full = os.path.abspath(os.path.expanduser(path))
+        linked = os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full))
+        return {os.path.normcase(full), os.path.normcase(linked)}
+
     checked: Set[str] = set()
     for row in results:
         if row.get("status") != "FEHLER":
             for name in [row.get("pfad"), row.get("datei"), *row.get("aliasse", [])]:
                 if name:
-                    checked.add(os.path.normcase(os.path.abspath(name)))
+                    checked |= names(name)
     for path in paths:
-        base = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
-        if any(f == base or f.startswith(os.path.join(base, "")) for f in checked):
+        bases = names(path)
+        if any(f == base or f.startswith(os.path.join(base, "")) for base in bases for f in checked):
             continue
-        if any(layer.get("store_root") in (base, os.path.join(base, "models")) for layer in layers):
+        if any(layer.get("store_root") in (base, os.path.join(base, "models")) for base in bases for layer in layers):
             continue
         return True
     return False
@@ -8129,8 +8201,8 @@ def _report_json(data: Dict[str, Any]) -> str:
                   lambda m: json.dumps(m.group(), ensure_ascii=True)[1:-1], text)
 
 
-def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[str]) -> None:
-    """Write report atomically via temp file + os.replace; never overwrite a scanned file."""
+def _check_report_target(target_path: str, is_html: bool, scanned_realpaths: Set[str]) -> str:
+    """Return the absolute target. Reject links, scanned files and anything that is not an earlier report."""
     abs_target = os.path.abspath(os.path.expanduser(target_path))
     if os.path.islink(abs_target):
         raise ValueError(L(f"Report path must not be a symlink: {target_path}", f"Berichtsziel darf kein Symlink sein: {target_path}"))
@@ -8138,19 +8210,25 @@ def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[st
     if os.path.exists(abs_target) and real_target not in scanned_realpaths:
         # Only replace an earlier report, never a sidecar, manifest or other input.
         with SafeFileReader(abs_target, byte_budget=4096) as previous:
-            prefix = previous.read_at(0, 4096)
+            # Version 2.1 wrote CRLF line endings on Windows.
+            prefix = previous.read_at(0, 4096).replace(b"\r\n", b"\n")
         prior_json = prefix.startswith(b'{\n  "schema_version":') and b'": "gguf_check.py ' in prefix[:240]
-        prior_html = prefix.lower().startswith(b"<!doctype html") and b"<title>gguf-check" in prefix.lower()
-        is_html = content.startswith("<!DOCTYPE html>")
+        prior_html = bool(re.match(rb"<!DOCTYPE html>.{0,300}<title>GGUF-Check \d[\d.]* (?:Security Report|Sicherheitsbericht)</title>", prefix, re.S))
         if not (prior_html if is_html else prior_json):
             raise ValueError(L("Choose a new report filename.", "Bitte einen neuen Berichtsnamen wählen."))
     if real_target in scanned_realpaths:
         raise ValueError(L(f"Report path collides with a scanned input file: {target_path}", f"Berichtsziel kollidiert mit einer geprüften Eingabedatei: {target_path}"))
+    return abs_target
+
+
+def _atomic_write_text(target_path: str, content: str, scanned_realpaths: Set[str]) -> None:
+    """Write report atomically via temp file + os.replace; never overwrite a scanned file."""
+    abs_target = _check_report_target(target_path, content.startswith("<!DOCTYPE html>"), scanned_realpaths)
     parent = os.path.dirname(abs_target) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".gguf_check_", suffix=".tmp", dir=parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
         os.replace(tmp_path, abs_target)
     except BaseException:
@@ -8180,13 +8258,18 @@ def render_html_report(data: Dict[str, Any]) -> str:
                or stat_d.get("abgebrochen") or stat_d.get("exitcode") == 2
                or any(o.get("unvollstaendig") for o in data.get("ollama_vorlagen", [])))
     headline = ""
-    if partial:
+    alerts = sevs["AUFFÄLLIG"] + sevs["KRITISCH"]
+    if alerts:
+        headline = L(f"{alerts} suspicious or critical finding(s). Do not run the affected models.", f"Auffällige oder kritische Befunde: {alerts}. Betroffene Modelle nicht starten.")
+        if partial:
+            headline += " " + L("The scan is also incomplete.", "Die Prüfung ist außerdem unvollständig.")
+    elif partial:
         headline = L("Scan incomplete. Review the details below.", "Prüfung unvollständig. Bitte die Details unten prüfen.")
     elif any(h["status"] == "TREFFER" for h in host_d):
         headline = L("Review system alerts below.", "Bitte die Systemtreffer unten prüfen.")
     elif not results:
         headline = L("No files checked.", "Keine Dateien geprüft.")
-    elif not (sevs["AUFFÄLLIG"] or sevs["KRITISCH"]):
+    else:
         headline = L("No suspicious or critical file findings.", "Keine auffälligen oder kritischen Dateibefunde.")
     cards_html: List[str] = []
     for r in results:
@@ -8262,6 +8345,8 @@ h1 {{ margin:0 0 6px; font-size:22px; }}
 .pill {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; color:#fff; }}
 .pill.ok {{ background:var(--ok); }} .pill.info {{ background:var(--info); color:#0e1117; }}
 .pill.warn {{ background:var(--warn); color:#0e1117; }} .pill.crit {{ background:var(--crit); }} .pill.unk {{ background:var(--unk); }}
+.scroll {{ overflow-x:auto; }}
+@media (max-width:600px) {{ body {{ padding:12px; }} }}
 table {{ width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--bd); border-radius:8px; overflow:hidden; margin-bottom:20px; }}
 th, td {{ text-align:left; padding:9px 11px; border-bottom:1px solid var(--bd); vertical-align:top; }}
 th {{ font-size:12px; color:var(--muted); text-transform:uppercase; }}
@@ -8281,20 +8366,21 @@ footer {{ color:var(--muted); font-size:12px; margin-top:24px; border-top:1px so
 <h1>GGUF-Check {e(VERSION)} - {e(report_title)}</h1>
 <div class="sub">{L("Mode", "Modus")}: <b>{e(data.get("modus") or data.get("zielart"))}</b> · {L("Host", "Rechner")}: {e(data.get("rechner"))} ({e(data.get("system"))}) · {L("Time", "Zeitpunkt")}: {e(data.get("zeit"))}</div>
 <div class="grid">
-  <div class="kpi"><b>{e(fmt_int(len(results)))}</b><span>{L("Scanned Files", "Geprüfte Dateien")}</span></div>
+  <div class="kpi"><b>{e(fmt_int(len(data.get("dateien", []))))}</b><span>{L("Scanned Files", "Geprüfte Dateien")}</span></div>
+{f'  <div class="kpi"><b>{e(fmt_int(len(data["ollama_vorlagen"])))}</b><span>{L("Ollama Checks", "Ollama-Prüfungen")}</span></div>' if data.get("ollama_vorlagen") else ""}
   <div class="kpi"><b>{e(fmt_int(sevs.get("OK", 0)))}</b><span>OK</span></div>
   <div class="kpi"><b>{e(fmt_int(sevs.get("AUFFÄLLIG", 0) + sevs.get("KRITISCH", 0)))}</b><span>{L("Suspicious / Critical", "Auffällig / Kritisch")}</span></div>
   <div class="kpi"><b>{e(fmt_int(incomplete))}</b><span>{L("Unclear / Error", "Unklar / Fehler")}</span></div>
   <div class="kpi"><b>{e(fmt_size(int(stat_d.get("modell_bytes_gesamt", 0))))}</b><span>{L("Total Model Size", "Modellgröße gesamt")}</span></div>
-  <div class="kpi"><b>{e(fmt_size(int(stat_d.get("physisch_gelesene_bytes", 0))))}</b><span>{L("Physically Read", "Physisch gelesen")}</span></div>
+  <div class="kpi"><b>{e(fmt_size(int(stat_d.get("physisch_gelesene_bytes", 0))))}</b><span>{L("Read", "Gelesen")}</span></div>
   <div class="kpi"><b>{e(fmt_secs(float(stat_d.get("dauer_sekunden", 0.0))))}</b><span>{L("Duration", "Laufzeit")}</span></div>
 </div>
 {f"<p><strong>{e(headline)}</strong></p>" if headline else ""}
 {f"<h2>{L('Findings', 'Befundkarten')}</h2>" + "".join(cards_html) if cards_html else ""}
 <h2>{L("System & Runner Checks", "System- und Runner-Prüfungen")}</h2>
-<table><thead><tr><th>{L("Check", "Prüfung")}</th><th>{L("Platform", "Plattform")}</th><th>Status</th><th>Details</th></tr></thead><tbody>{host_rows or f'<tr><td colspan="4">{L("No host checks executed.", "Keine Systemprüfungen ausgeführt.")}</td></tr>'}</tbody></table>
+<div class="scroll"><table><thead><tr><th>{L("Check", "Prüfung")}</th><th>{L("Platform", "Plattform")}</th><th>Status</th><th>Details</th></tr></thead><tbody>{host_rows or f'<tr><td colspan="4">{L("No host checks executed.", "Keine Systemprüfungen ausgeführt.")}</td></tr>'}</tbody></table></div>
 <h2>{L("All Scanned Files", "Alle geprüften Dateien")}</h2>
-<table><thead><tr><th>Status</th><th>{L("File", "Datei")}</th><th>Format</th><th class="num">{L("Size", "Größe")}</th><th>{L("Origin", "Herkunft")}</th></tr></thead><tbody>{"".join(rows_html) or f'<tr><td colspan="5">{L("No files found.", "Keine Dateien gefunden.")}</td></tr>'}</tbody></table>
+<div class="scroll"><table><thead><tr><th>Status</th><th>{L("File", "Datei")}</th><th>Format</th><th class="num">{L("Size", "Größe")}</th><th>{L("Origin", "Herkunft")}</th></tr></thead><tbody>{"".join(rows_html) or f'<tr><td colspan="5">{L("No files found.", "Keine Dateien gefunden.")}</td></tr>'}</tbody></table></div>
 <footer>{L("Read-only inspection without loading models. No guarantee against unknown attacks or trojaned weights. Cloud guard:", "Nur lesende Prüfung ohne Modellausführung. Keine Garantie gegen unbekannte Angriffe oder manipulierte Gewichte. Cloud-Schutz:")} {e(stat_d.get("cloud_schutz", "-"))} · {L("Skipped:", "Übersprungen:")} {e(stat_d.get("uebersprungen_cloud", 0))} Cloud, {e(stat_d.get("uebersprungen_rechte", 0))} {L("no read access", "ohne Leserecht")}.</footer>
 </div>
 </body>
@@ -9010,7 +9096,7 @@ class GGUFCheckTUI:
         use_color: bool = True,
         use_unicode: bool = True,
         workers: int = 2,
-        max_file_seconds: float = 120.0,
+        max_file_seconds: Optional[float] = None,
         max_zero_scale_mb: int = 256,
         hf_token: Optional[str] = None,
         initial_mode: Optional[str] = None,
@@ -9074,6 +9160,7 @@ class GGUFCheckTUI:
         self.ollama_findings: List[RuleFinding] = []
         self.host_checks: List[HostCheckResult] = []
         self.scanned_realpaths: Set[str] = set()
+        self.target_failed = False
         self.live_feed: List[Dict[str, Any]] = []
         self.live_scroll = 0
         self.exit_code = 0
@@ -9146,6 +9233,7 @@ class GGUFCheckTUI:
                 return f"..{sep}{parts[-2]}{sep}{tail}"
             if cell_width(tail) + 3 <= max_w:
                 return f"..{sep}{tail}"
+            return truncate_middle(tail, max_w)
         return truncate_middle(disp, max_w)
 
     def _sev_pill(self, sv: str, compact: bool = False) -> str:
@@ -9211,6 +9299,8 @@ class GGUFCheckTUI:
         self.ollama_findings = []
         self.host_checks = []
         self.scanned_realpaths = set()
+        self.scan_roots = []
+        self.target_failed = False
         self.live_feed = []
         self.live_scroll = 0
         self.res_sel = 0
@@ -9272,6 +9362,8 @@ class GGUFCheckTUI:
                             token=resolve_hf_token(self.hf_token),
                             progress_cb=lambda s, r=repo: q.put(("active", (r, s, 0))),
                         )
+                        if not any(x.get("status") != "FEHLER" for x in rlist):
+                            q.put(("target_failed", None))
                         if rlist:
                             q.put(("candidates_total", (len(rlist), sum(int(x.get("groesse", 0)) for x in rlist))))
                             for rr in rlist:
@@ -9285,6 +9377,7 @@ class GGUFCheckTUI:
                                 "regeln": [], "abdeckung": {"remote": "vollständig"},
                             }))
                     except Exception as exc:
+                        q.put(("target_failed", None))
                         q.put(("result", {
                             "datei": repo, "pfad": repo, "format": "HF-Remote", "groesse": 0,
                             "gelesene_bytes": 0, "status": "FEHLER", "schweregrad": "FEHLER",
@@ -9417,13 +9510,16 @@ class GGUFCheckTUI:
     def drain_events(self) -> bool:
         """Process pending events from background scan thread."""
         changed = False
-        for _ in range(120):
+        # After a cancel, drain everything so the next key press quits instead of cancelling again.
+        for _ in range(100_000 if self.scan_interrupted else 120):
             try:
                 ev, payload = self._ev_q.get_nowait()
             except queue.Empty:
                 break
             changed = True
-            if ev == "roots":
+            if ev == "target_failed":
+                self.target_failed = True
+            elif ev == "roots":
                 self.scan_roots = payload
             elif ev == "phase":
                 self.scan_phase, self.scan_phase_label = payload
@@ -9511,6 +9607,7 @@ class GGUFCheckTUI:
                         or any(h.status == "TREFFER" for h in self.host_checks)
                     )
                     failed = _scan_failed(self.results, self.ollama_tpls, self.scan_target_kind in ("hf", "pfade"), self.strict, self.disc_stats, self.host_checks)
+                    failed |= self.target_failed
                     if self.scan_target_kind == "pfade":
                         failed |= _missing_target([p for _, p in self.scan_roots], self.results, self.ollama_tpls)
                     self.exit_code = 130 if self.scan_interrupted else (1 if has_alert else (2 if failed else 0))
@@ -9527,6 +9624,8 @@ class GGUFCheckTUI:
                         )
                         if self.exit_code == 2 or _incomplete_files(self.results) or not (self.results or self.ollama_tpls):
                             msg = L("Scan incomplete. Review the results.", "Prüfung unvollständig. Bitte Ergebnisse prüfen.")
+                        if has_alert:
+                            msg = L("Alerts found. Review the results before using these models.", "Warnungen gefunden. Bitte Ergebnisse prüfen, bevor du diese Modelle nutzt.")
                         self.set_toast(msg, 4.5)
                 self.screen = "results"
                 self.res_sel = 0
@@ -9641,12 +9740,17 @@ class GGUFCheckTUI:
         )
         written: List[str] = []
         try:
+            if self.exp_html and self.exp_json:
+                base = re.sub(r"\.(?:html|json)$", "", base, flags=re.I)
+            hp = base if base.lower().endswith(".html") else (base + ".html")
+            jp = base if base.lower().endswith(".json") else (base + ".json")
+            for wanted, target in ((self.exp_html, hp), (self.exp_json, jp)):
+                if wanted:
+                    _check_report_target(target, target == hp, self.scanned_realpaths)
             if self.exp_html:
-                hp = base if base.lower().endswith(".html") else (base + ".html")
                 _atomic_write_text(hp, render_html_report(rep), self.scanned_realpaths)
                 written.append(self._disp_path(hp))
             if self.exp_json:
-                jp = base if base.lower().endswith(".json") else (base + ".json")
                 _atomic_write_text(jp, _report_json(localize_json_report(rep)) + "\n", self.scanned_realpaths)
                 written.append(self._disp_path(jp))
             self.exp_message = L("Saved: ", "Gespeichert: ") + ", ".join(written)
@@ -10167,7 +10271,7 @@ class GGUFCheckTUI:
         if not self.use_unicode:
             trans = str.maketrans({
                 "↑": "^", "↓": "v", "←": "<", "→": ">",
-                "▶": ">", "✓": "+", "✗": "x", "·": "|",
+                "▶": ">", "✓": "+", "✗": "x", "±": "~", "·": "|",
                 "─": "-", "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+",
                 "█": "_", "░": ".", "◉": "*", "○": "o", "…": ".", "★": "*", "›": ">",
             })
@@ -10398,7 +10502,11 @@ class GGUFCheckTUI:
         if len(out) + 2 <= height:
             out.append(" " * cols)
 
-        out.append(opt_line)
+        if len(out) < height:
+            out.append(opt_line)
+        else:
+            # Without room for the options row its click areas would sit on the footer.
+            self._click_targets = [t for t in self._click_targets if not str(t[4]).startswith("opt_")]
         return out
 
     def _render_wizard_narrow(self, cols: int, height: int) -> List[str]:
@@ -10892,7 +11000,7 @@ def run_tui_app(
     *,
     no_color: bool = False,
     workers: int = 2,
-    max_file_seconds: float = 120.0,
+    max_file_seconds: Optional[float] = None,
     max_zero_scale_mb: int = 256,
     hf_token: Optional[str] = None,
     strict: bool = False,
@@ -10916,43 +11024,45 @@ def run_tui_app(
         app.strict = strict
         last_size = term.size()
         dirty = True
-        while app.running:
-            cur_size = term.size()
-            if cur_size != last_size:
-                last_size = cur_size
-                dirty = True
-            if app.drain_events():
-                dirty = True
-            if dirty:
-                frame = app.render_frame(cur_size[0], cur_size[1])
-                try:
-                    term.present(frame)
-                except OSError as exc:
-                    if exc.errno not in (errno.EIO, errno.ENXIO, errno.EPIPE):
-                        raise
-                    app.exit_code = 129
+        try:
+            while app.running:
+                cur_size = term.size()
+                if cur_size != last_size:
+                    last_size = cur_size
+                    dirty = True
+                if app.drain_events():
+                    dirty = True
+                if dirty:
+                    frame = app.render_frame(cur_size[0], cur_size[1])
+                    try:
+                        term.present(frame)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EIO, errno.ENXIO, errno.EPIPE):
+                            raise
+                        app.exit_code = 129
+                        break
+                    dirty = False
+                pending = term.process_signal()
+                if pending:
+                    app.exit_code = pending
                     break
-                dirty = False
-            pending = term.process_signal()
-            if pending:
-                app.exit_code = pending
-                break
-            ev = term.read_event(timeout=0.08)
-            pending = term.process_signal()
-            if pending:
-                app.exit_code = pending
-                break
-            if ev and ev[0] == "EOF":
-                app.exit_code = 130
-                break
-            if ev is not None:
-                app.drain_events()
-                app.handle_event(ev[0], ev[1])
-                dirty = True
-        if app.scan_active:
-            app.cancel_scan()
-            if app._scan_thread is not None:
-                app._scan_thread.join(timeout=2.0)
+                ev = term.read_event(timeout=0.08)
+                pending = term.process_signal()
+                if pending:
+                    app.exit_code = pending
+                    break
+                if ev and ev[0] == "EOF":
+                    app.exit_code = 130
+                    break
+                if ev is not None:
+                    app.drain_events()
+                    app.handle_event(ev[0], ev[1])
+                    dirty = True
+        finally:
+            if app.scan_active:
+                app.cancel_scan()
+                if app._scan_thread is not None:
+                    app._scan_thread.join(timeout=2.0)
         return app.exit_code
 
 
@@ -10963,7 +11073,9 @@ def run_tui_app(
 def _normalize_cli_argv(raw_argv: Sequence[str]) -> List[str]:
     """Normalize shorthand -de / -en language flags before argparse parses them."""
     out: List[str] = []
-    for a in raw_argv:
+    for i, a in enumerate(raw_argv):
+        if a == "--":
+            return out + list(raw_argv[i:])  # Everything after this is a path.
         if a == "-de":
             out.append("--de")
         elif a == "-en":
@@ -10979,6 +11091,8 @@ def _detect_early_language(norm_argv: Sequence[str]) -> str:
     i = 0
     while i < len(norm_argv):
         a = norm_argv[i]
+        if a == "--":
+            break
         if a == "--de":
             lang = "de"
         elif a == "--en":
@@ -11021,7 +11135,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "  gguf-check --deep -de                     Lokale Laufwerke + umbenannte Dateien + SHA-256\n"
             "  gguf-check /pfad/zu/modellen -de          Nur diesen Ordner oder diese Datei prüfen\n"
             "  gguf-check --hf besitzer/repo -de         Hugging-Face-Repo ohne Download prüfen\n"
-            "  gguf-check --self-test -de                Isolierten Offline-Selbsttest ausführen\n",
+            "  gguf-check --self-test -de                Isolierten Offline-Selbsttest ausführen (20 Prüfungen)\n",
         ),
     )
     ap.add_argument("pfade", metavar="PATH", nargs="*", help=L("Optional files or folders to scan instead of automatic discovery.", "Optionale Dateien oder Ordner. Begrenzt die Suche auf genau diese Ziele."))
@@ -11046,7 +11160,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     verb_grp.add_argument("-v", "--verbose", action="store_true", help=L("Verbose output including informational cards.", "Ausführliche Ausgabe inklusive Hinweiskarten."))
     verb_grp.add_argument("-q", "--quiet", action="store_true", help=L("Show findings, errors and summary only.", "Nur Befunde, Fehler und Abschlussbericht zeigen."))
     ap.add_argument("--workers", type=int, default=2, help=L("Parallel scan workers (1-16, default: 2).", "Parallele Prüf-Worker (1 bis 16, Standard: 2)."))
-    ap.add_argument("--max-file-seconds", type=float, default=120.0, help=L("Per-file time budget in seconds (default: 120).", "Zeitbudget pro Datei in Sekunden (Standard: 120)."))
+    ap.add_argument("--max-file-seconds", type=float, default=None, help=L("Per-file time budget in seconds (default: 120, deep: 1800).", "Zeitbudget pro Datei in Sekunden (Standard: 120, Deep: 1800)."))
     ap.add_argument("--max-zero-scale-mb", type=int, default=256, help=L("Max MB per file for deep zero-scale analysis (default: 256).", "Max. geprüfte MB für Zero-Scale-Analyse im Deep Scan (Standard: 256)."))
     ap.add_argument("--version", action="version", version=f"gguf-check {VERSION}")
     return ap
@@ -11075,7 +11189,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.quick and (args.deep or args.standard or args.mode in ("standard", "deep")):
         print(L("--quick requires only mode.", "--quick setzt den Only-Modus voraus."), file=sys.stderr)
         return 2
-    if not math.isfinite(args.max_file_seconds) or args.max_file_seconds <= 0 or args.max_zero_scale_mb < 0:
+    seconds = args.max_file_seconds
+    if seconds is not None and (not math.isfinite(seconds) or seconds <= 0) or args.max_zero_scale_mb < 0:
         print(L("Invalid limits", "Ungültige Grenzen") + " (--max-file-seconds > 0, --max-zero-scale-mb >= 0)", file=sys.stderr)
         return 2
     if args.workers < 1 or args.workers > 16:
@@ -11106,11 +11221,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 initial_paths=explicit_paths,
                 initial_hf=list(args.hf),
             )
+        except KeyboardInterrupt:
+            return 130
         except ValueError as exc:
             print(L(f"Error: {exc}", f"Fehler: {exc}"), file=sys.stderr)
             return 2
 
     json_to_stdout = (args.json == "-")
+    if json_to_stdout:
+        # Windows pipes default to a legacy code page. JSON readers expect UTF-8.
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except AttributeError:
+            pass
     ui_stream = sys.stderr if json_to_stdout else sys.stdout
     ui = TerminalUI(
         stream=ui_stream,
@@ -11139,8 +11262,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.json == "-":
                     sys.stdout.write(payload)
                 else:
-                    _atomic_write_text(args.json, payload, set())
+                    try:
+                        _atomic_write_text(args.json, payload, set())
+                    except OSError as exc:
+                        print(L(f"Error writing JSON report: {exc}", f"Fehler beim Schreiben des JSON-Berichts: {exc}"), file=sys.stderr)
+                        return 2
             return code
+
+        for target, is_html in ((args.json, False), (args.html, True)):
+            if target and target != "-":
+                # Fail before a long scan instead of losing the report afterwards.
+                try:
+                    _check_report_target(target, is_html, set())
+                except OSError as exc:
+                    raise ValueError(str(exc)) from exc
 
         mode: str = explicit_mode_flag or "standard"
 

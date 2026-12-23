@@ -25,7 +25,7 @@ The optional npm launcher needs Node.js 16+ and Python on PATH. Windows also sup
 | `--standard` | Adds user model folders, Downloads and eligible external drives | Includes weight samples and host checks. Default CLI mode. |
 | `--deep` | Searches eligible local drives and looks for renamed files by content | More extensive checks, including SHA-256 for local GGUF and Safetensors files. Can take a long time. |
 
-**Pass paths to limit the scope.** Explicit paths replace automatic discovery and skip host checks. A deep scan of a single file is often more useful than scanning every drive.
+**Pass paths to limit the scope.** Explicit paths replace automatic discovery and skip host checks. Without a mode flag they use standard checks and the JSON field `mode` is null. A deep scan of a single file is often more useful than scanning every drive.
 
 ```sh
 gguf-check --only /path/to/models
@@ -48,6 +48,7 @@ The offline CLI self-test runs 20 checks. The interactive self-test uses 15 samp
 | 2 | Usage, scan or export error. Also returned when an explicit target cannot be checked at all, including an empty target or a failed remote request. |
 | 127 | The Node launcher could not find a usable interpreter. |
 | 130 | Interrupted with Ctrl+C. |
+| 128 + N | Ended by signal N, for example 143 for SIGTERM. |
 
 Use **`--strict`** for automation. It also returns 2 for unclear results, file or host errors, incomplete Ollama layers and recorded cloud or permission skips. A planned sample can still pass. Check coverage and the summary before relying on a result. An unknown Pickle reference is informational. A call to an unknown target is unclear.
 
@@ -63,7 +64,7 @@ JSON keeps schema version 2. Use `severity` and `coverage` for each file (`schwe
 
 ## Limits and privacy
 
-The scanner opens inputs read-only. It never loads a model, evaluates a template or runs files from an archive. Exports write reports to the selected destinations. Use fresh filenames. Earlier reports may be replaced. The self-tests create temporary files. Reports may contain hostnames, file paths and evidence excerpts. Review them before sharing.
+The scanner opens inputs read-only. It never loads a model, evaluates a template or runs files from an archive. Exports write reports to the selected destinations. Use fresh filenames. Only an earlier gguf-check report in the same format can be replaced. Any other existing file stops the run with exit code 2 before the scan starts. The self-tests create temporary files. Reports may contain hostnames, file paths and evidence excerpts. Review them before sharing.
 
 Local scans make no direct network requests. Installing or running through npm may contact the registry. Operating systems can fetch files on mounted or synced storage. The scanner tries to skip known cloud placeholders and network mounts, but detection varies by platform. Choose local paths for an offline check.
 
@@ -73,6 +74,6 @@ Template checks are heuristic. The scanner compares original text and a normaliz
 
 ZIP and TAR checks select entries by name and share a limit of 4,096 entries and 256 MiB of member data. Individual reads are capped at 64 MiB or a smaller format limit. Nested ZIP inspection stops after three levels. Unsupported model members, damaged entries and exhausted budgets can leave a partial result. The scanner continues with readable siblings when possible. A detected alert still returns 1. Use `--strict` to return 2 for incomplete checks without an alert. Ordinary archive contents outside the selected formats are out of scope.
 
-Fast and standard scans normally budget 32 MiB and 64 MiB respectively per candidate reader. Deep mode still has format limits, including a default 256 MiB budget for zero-scale analysis. Deadlines are cooperative. Large, encrypted, damaged or unsupported inputs can remain unclear. Strata and 7z headers are recognized without parsing their contents. Core ML and TensorFlow Lite files identified by extension are unsupported. Sampling, static patterns and known hashes cannot exclude hidden behavior or subtle changes to model weights.
+Fast and standard scans normally budget 32 MiB and 64 MiB respectively per candidate reader. Large tokenizers are sampled in standard mode and read completely in deep mode. Deep mode still has format limits, including a default 256 MiB budget for zero-scale analysis. Deadlines are cooperative. Large, encrypted, damaged or unsupported inputs can remain unclear. Strata and 7z headers are recognized without parsing their contents. Core ML and TensorFlow Lite files identified by extension are unsupported. Sampling, static patterns and known hashes cannot exclude hidden behavior or subtle changes to model weights.
 
 [Changes in 2.2.0](CHANGELOG.md) · [German guided scan prompt](PROMPT_KI_AGENT_DE.md) · [MIT license](LICENSE)
